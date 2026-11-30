@@ -174,7 +174,8 @@ public final class LiteStateManagerOverrideModule extends AbstractModule {
       Metrics metrics,
       SelfValidatorInfo selfValidatorInfo,
       LedgerProofBundle initialLatestProof,
-      LiteIdentityGuard identityGuard) {
+      LiteIdentityGuard identityGuard,
+      NodeRustEnvironment nodeRustEnvironment) {
     // Every epoch change is checked against this process' identity before anyone sees it.
     final EventDispatcher<LedgerUpdate> guardedLedgerUpdateDispatcher =
         ledgerUpdate -> {
@@ -208,7 +209,8 @@ public final class LiteStateManagerOverrideModule extends AbstractModule {
         initialBftConfiguration.getProposerElection(),
         metrics,
         selfValidatorInfo,
-        initialLatestProof);
+        initialLatestProof,
+        new RustLiteFollower(metrics, nodeRustEnvironment));
   }
 
   @Provides

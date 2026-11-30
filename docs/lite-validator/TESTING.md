@@ -17,9 +17,11 @@ Tests specific to the lite validator include: start checks and configuration
 following the database (`LiteLedgerFollowerTest`, `LiteFollowerRunnerTest`,
 `LiteLedgerFollowerUrgencyTest`, `LiteNodeRustEnvironmentTest`), consensus commits that wait for
 the database (`StateComputerLedgerLiteTest`, `LitePendingConsensusCommitsTest`), vote withholding
-(`PacemakerVoteWithholdingTest`, `LiteStartEpochVoteWithholdingTest`) and memory trimming
-(`LiteMemoryTrimmerTest`); in Rust the consistency gate, the secondary view lock and the WAL links
-(`cargo test -p state-manager lite`, `cargo test -p state-manager wal_links`).
+(`PacemakerVoteWithholdingTest`, `LiteStartEpochVoteWithholdingTest`), prepares withheld on a
+mismatching database view (`LiteStateComputerTest`, `StateComputerLedgerLiteTest`) and memory
+trimming (`LiteMemoryTrimmerTest`); in Rust the consistency gate, prepares on a mismatching view,
+the secondary view lock and the WAL links (`cargo test -p state-manager lite`,
+`cargo test -p state-manager wal_links`).
 
 ## Local networks
 
@@ -85,6 +87,18 @@ Measured there:
 | state version | equal to the validator's in nearly all samples, otherwise a few versions behind |
 | validator `missed_count` | 0 throughout |
 | memory | see [OPERATIONS.md](OPERATIONS.md#memory); without `malloc_trim` the process reached a 4 GB limit after ~15 h, with it the native part stays without trend |
+| restarts | one in the first 8 days as a validator (`v1.4.0.0-lite.1`), see below |
+
+On 2026-11-29, after 8 days without a restart, the lite validator stopped once (exit 255) and was
+restarted by systemd 2 minutes later. Preparing a vertex, it executed the vertex's ancestors on its
+database view and got a different state than when it had prepared them itself (same transaction
+root, different state and receipt roots). The standard node committed that vertex half a second
+later with the state of the first preparation: the lite validator had voted on the right state, and
+the wrong one was never used. The cause is not proven; most likely the view showed parts of the
+database (RocksDB column families) at different points for a moment, which the consistency gate did
+not check. Since then, such a mismatch withholds the vertex and triggers an immediate catch-up
+instead of stopping the process, and the gate also refuses a view whose state tree is ahead of its
+proof (see [OPERATIONS.md](OPERATIONS.md#troubleshooting)).
 
 ## Not tested
 

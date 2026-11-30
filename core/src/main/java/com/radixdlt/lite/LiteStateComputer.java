@@ -83,7 +83,10 @@ import com.radixdlt.serialization.Serialization;
 import com.radixdlt.statecomputer.RustStateComputer;
 import com.radixdlt.statecomputer.commit.CommitSummary;
 import com.radixdlt.statecomputer.commit.LedgerProof;
+import com.radixdlt.statecomputer.commit.PrepareRequest;
+import com.radixdlt.statecomputer.commit.PrepareResult;
 import com.radixdlt.utils.UInt32;
+import java.util.function.LongSupplier;
 
 /**
  * The state computer of a lite validator. It prepares vertices like a regular node, but it never
@@ -94,10 +97,23 @@ import com.radixdlt.utils.UInt32;
  *       only turned into a {@link LedgerUpdate} (epoch changes, mempool, consensus sync);
  *   <li>a commit coming from this node's own consensus is refused for now (a lite validator does
  *       not take part in consensus before phase 5 of the development plan);
- *   <li>protocol updates are executed by the primary; this process stops when it sees one.
+ *   <li>protocol updates are executed by the primary; this process stops when it sees one;
+ *   <li>a prepare whose ancestors do not lead to the expected state (the database view could not be
+ *       trusted at that moment) withholds the vertex instead of stopping the process.
  * </ul>
  */
 public final class LiteStateComputer extends REv2StateComputer {
+  /**
+   * For how long prepares may keep failing on state mismatches before this process stops (a restart
+   * re-opens the primary's database). A single mismatch passes with the next catch-up.
+   */
+  static final long MAX_MISMATCH_STREAK_NANOS = 60_000_000_000L;
+
+  private final RustLiteFollower rustLiteFollower;
+  private final LongSupplier nanoClock;
+
+  /** When the current streak of mismatching prepares began ({@code null}: no streak). */
+  private Long mismatchStreakStartNanos = null;
 
   public LiteStateComputer(
       RustStateComputer stateComputer,
@@ -111,7 +127,40 @@ public final class LiteStateComputer extends REv2StateComputer {
       ProposerElection initialProposerElection,
       Metrics metrics,
       SelfValidatorInfo selfValidatorInfo,
-      LedgerProofBundle initialLatestProof) {
+      LedgerProofBundle initialLatestProof,
+      RustLiteFollower rustLiteFollower) {
+    this(
+        stateComputer,
+        mempool,
+        rustProtocolUpdate,
+        proposalLimitsConfig,
+        hasher,
+        ledgerUpdateEventDispatcher,
+        mempoolAddSuccessEventDispatcher,
+        serialization,
+        initialProposerElection,
+        metrics,
+        selfValidatorInfo,
+        initialLatestProof,
+        rustLiteFollower,
+        System::nanoTime);
+  }
+
+  LiteStateComputer(
+      RustStateComputer stateComputer,
+      RustMempool mempool,
+      RustProtocolUpdate rustProtocolUpdate,
+      ProposalLimitsConfig proposalLimitsConfig,
+      Hasher hasher,
+      EventDispatcher<LedgerUpdate> ledgerUpdateEventDispatcher,
+      EventDispatcher<MempoolAddSuccess> mempoolAddSuccessEventDispatcher,
+      Serialization serialization,
+      ProposerElection initialProposerElection,
+      Metrics metrics,
+      SelfValidatorInfo selfValidatorInfo,
+      LedgerProofBundle initialLatestProof,
+      RustLiteFollower rustLiteFollower,
+      LongSupplier nanoClock) {
     super(
         stateComputer,
         mempool,
@@ -125,6 +174,32 @@ public final class LiteStateComputer extends REv2StateComputer {
         metrics,
         selfValidatorInfo,
         initialLatestProof);
+    this.rustLiteFollower = rustLiteFollower;
+    this.nanoClock = nanoClock;
+  }
+
+  /**
+   * Prepares through the lite follower: a state mismatch drops the execution cache, makes the next
+   * catch-up run at once and withholds the vertex ({@link LiteRetryLaterException}, which the
+   * ledger turns into "not prepared"). Should mismatches go on for {@link
+   * #MAX_MISMATCH_STREAK_NANOS}, this process stops. Runs under the ledger lock.
+   */
+  @Override
+  protected PrepareResult executePrepare(PrepareRequest prepareRequest) {
+    final var result = this.rustLiteFollower.prepare(prepareRequest);
+    if (result.isSuccess()) {
+      this.mismatchStreakStartNanos = null;
+      return result.unwrap();
+    }
+    final var now = this.nanoClock.getAsLong();
+    if (this.mismatchStreakStartNanos == null) {
+      this.mismatchStreakStartNanos = now;
+    } else if (now - this.mismatchStreakStartNanos > MAX_MISMATCH_STREAK_NANOS) {
+      throw new LiteMustStopException(
+          "Prepares have not matched the database view for %d s; a restart re-opens the primary's database. Last mismatch: %s"
+              .formatted(MAX_MISMATCH_STREAK_NANOS / 1_000_000_000L, result.unwrapError()));
+    }
+    throw new LiteRetryLaterException("prepare withheld: " + result.unwrapError());
   }
 
   @Override

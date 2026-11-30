@@ -74,6 +74,7 @@ use node_common::metrics::*;
 use prometheus::{Histogram, IntCounter, IntGauge};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 /// Start checks of a lite validator (the layer of database protection which is in our own code).
 ///
@@ -176,7 +177,8 @@ pub enum LiteCatchUpError {
 }
 
 /// The consistency gate: the top state version must be the same in the proofs, the transactions and
-/// the transaction identifiers, and the proof's hashes must be those of the top transaction.
+/// the transaction identifiers, the proof's hashes must be those of the top transaction, and the
+/// state tree must not have a root of a later state version.
 ///
 /// The primary writes a commit as one atomic batch, so this is expected to always hold. It is
 /// checked anyway, since everything a lite validator signs is derived from this view.
@@ -202,6 +204,20 @@ pub fn lite_consistent_view(database: &ActualStateManagerDatabase) -> Result<Lit
     if header.hashes != identifiers.resultant_ledger_hashes {
         return Err(format!(
             "ledger hashes of proof and identifiers differ at state version {}",
+            header.state_version.number()
+        ));
+    }
+    // The state tree must not be ahead of the proof: a root node of the next state version would
+    // mean that its column family shows a commit which the proof's does not. (Only the absence is
+    // checked: it cannot be wrong, whereas which versions have a root is the tree's business.)
+    let next_root_key = StoredTreeNodeKey::new(
+        header.state_version.number() + 1,
+        NibblePath::new_even(vec![]),
+    );
+    if database.get_node(&next_root_key).is_some() {
+        return Err(format!(
+            "the state tree has a root of state version {}, the proof is at {}",
+            header.state_version.number() + 1,
             header.state_version.number()
         ));
     }
@@ -243,6 +259,7 @@ struct LiteFollowMetrics {
     catch_ups: IntCounter,
     catch_up_seconds: Histogram,
     view_changes: IntCounter,
+    inconsistent_prepares: IntCounter,
     memory: LiteMemoryMetrics,
 }
 
@@ -358,6 +375,12 @@ impl LiteFollowState {
                     "Count of catch-ups which found a new top of the ledger.",
                 ))
                 .registered_at(registry),
+                inconsistent_prepares: IntCounter::with_opts(opts(
+                    "lite_inconsistent_prepares_total",
+                    "Count of prepares withheld because the database view did not lead to the \
+                     states named in the request (see StateManager::lite_prepare()).",
+                ))
+                .registered_at(registry),
                 memory: LiteMemoryMetrics::new(registry),
             }),
             ..Self::default()
@@ -383,6 +406,39 @@ pub fn lite_trim_memory() -> bool {
 }
 
 impl StateManager {
+    /// Lite validator: prepares a vertex like [`Preparator::prepare()`], but returns a state
+    /// mismatch (see [`Preparator::prepare_checked()`]) instead of panicking.
+    ///
+    /// A regular node's own database cannot disagree with what the node has prepared itself. A lite
+    /// validator's view comes from another node's files, and on 2026-11-29 (mainnet) the ancestor
+    /// transactions of a vertex once led to a different state than when this node had prepared
+    /// them (same transaction root, different state and receipt roots; the primary committed the
+    /// state of the first preparation). The view, or what was executed on it, could not be trusted
+    /// at that moment. On a mismatch, this therefore drops the execution cache (whose stages may
+    /// stem from that view) and makes the next catch-up run without postponement; the caller
+    /// withholds the vertex, which is always safe.
+    ///
+    /// The same rules as for [`Self::lite_catch_up()`] apply to the caller.
+    pub fn lite_prepare(
+        &self,
+        state: &mut LiteFollowState,
+        prepare_request: PrepareRequest,
+    ) -> Result<PrepareResult, String> {
+        let result = self.preparator.prepare_checked(prepare_request);
+        if let Err(mismatch) = &result {
+            warn!(
+                "Lite validator: a prepare was withheld, the database view did not match: {}",
+                mismatch
+            );
+            self.execution_cache_manager.clear();
+            state.last_catch_up = None;
+            if let Some(metrics) = &state.metrics {
+                metrics.inconsistent_prepares.inc();
+            }
+        }
+        result
+    }
+
     /// Lite validator: catches up with the primary (see [`Self::lite_catch_up()`]) - unless that
     /// can wait - and returns the top state version of the current view.
     ///
@@ -643,6 +699,13 @@ mod tests {
 
     /// Prepares (without committing) the next round update on top of the given node's ledger.
     fn prepare_next_round_update(state_manager: &StateManager) -> PrepareResult {
+        state_manager
+            .preparator
+            .prepare(next_round_update_request(state_manager))
+    }
+
+    /// The request to prepare the next round update on top of the given node's ledger.
+    fn next_round_update_request(state_manager: &StateManager) -> PrepareRequest {
         let database = state_manager.database.snapshot();
         let latest_proof = database.get_latest_proof().unwrap();
         let latest_epoch_proof = database.get_latest_epoch_proof().unwrap();
@@ -664,7 +727,7 @@ mod tests {
             ),
         };
         drop(database);
-        state_manager.preparator.prepare(PrepareRequest {
+        PrepareRequest {
             committed_ledger_hashes: top_identifiers.resultant_ledger_hashes,
             ancestor_transactions: vec![],
             ancestor_ledger_hashes: top_identifiers.resultant_ledger_hashes,
@@ -677,7 +740,7 @@ mod tests {
                 proposer_address,
                 proposer_timestamp_ms: latest_proof.ledger_header.proposer_timestamp_ms,
             },
-        })
+        }
     }
 
     fn top_of(state_manager: &StateManager) -> LiteView {
@@ -757,6 +820,76 @@ mod tests {
         assert_eq!(
             prepare_next_round_update(&lite).ledger_hashes,
             prepare_next_round_update(&primary).ledger_hashes
+        );
+    }
+
+    /// A request whose ancestors do not lead to the state it names (as on mainnet on 2026-11-29,
+    /// when the view could not be trusted for a moment).
+    fn mismatching_request(state_manager: &StateManager) -> PrepareRequest {
+        let mut request = next_round_update_request(state_manager);
+        request.ancestor_ledger_hashes.state_root = StateHash::from(Hash([7; 32]));
+        request
+    }
+
+    #[test]
+    #[should_panic(expected = "after ancestor transactions does not match the state")]
+    fn a_regular_prepare_still_panics_on_a_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = create_bootstrapped_state_manager(
+            StateManagerConfig::new_for_testing(dir.path().join("primary").to_str().unwrap()),
+            BabylonSettings::test_default(),
+        );
+        primary.preparator.prepare(mismatching_request(&primary));
+    }
+
+    #[test]
+    fn lite_withholds_a_prepare_on_a_mismatch_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary");
+        let secondary_path = dir.path().join("secondary");
+        let primary = create_bootstrapped_state_manager(
+            StateManagerConfig::new_for_testing(primary_path.to_str().unwrap()),
+            BabylonSettings::test_default(),
+        );
+        for _ in 0..3 {
+            prepare_and_commit_round_update(&primary);
+        }
+        let lite = new_lite(&primary_path, &secondary_path);
+        let mut state = LiteFollowState::new(&MetricRegistry::new());
+        lite.lite_follow(&mut state, 0, Duration::ZERO, Duration::from_secs(3600))
+            .unwrap();
+        assert!(state.last_catch_up.is_some());
+
+        // A mismatch is returned (not a panic), counted, and the next catch-up is due at once:
+        let mismatch = lite
+            .lite_prepare(&mut state, mismatching_request(&lite))
+            .unwrap_err();
+        assert!(
+            mismatch.contains("after ancestor transactions does not match"),
+            "{}",
+            mismatch
+        );
+        assert_eq!(
+            state.metrics.as_ref().unwrap().inconsistent_prepares.get(),
+            1
+        );
+        assert!(state.last_catch_up.is_none());
+
+        // The lite goes on as before: it follows and prepares what the primary prepares.
+        prepare_and_commit_round_update(&primary);
+        lite.lite_follow(&mut state, 0, Duration::ZERO, Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(top_of(&lite), top_of(&primary));
+        let prepared = lite
+            .lite_prepare(&mut state, next_round_update_request(&lite))
+            .unwrap();
+        assert_eq!(
+            prepared.ledger_hashes,
+            prepare_next_round_update(&primary).ledger_hashes
+        );
+        assert_eq!(
+            state.metrics.as_ref().unwrap().inconsistent_prepares.get(),
+            1
         );
     }
 

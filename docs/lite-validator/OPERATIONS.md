@@ -34,6 +34,7 @@ Metrics of the lite validator (Prometheus, port 3345):
 |---|---|
 | `rn_lite_catch_ups_total`, `rn_lite_catch_up_seconds` | catch-ups with the validator's database and their time |
 | `rn_lite_view_changes_total` | catch-ups that showed a new ledger state |
+| `rn_lite_inconsistent_prepares_total` | vertices not prepared because the database view did not lead to the expected state (see below); should stay 0 or grow very rarely |
 | `rn_lite_rocksdb_*` | memory of the RocksDB secondary (block cache, memtables, table readers, live versions) |
 | `rn_lite_malloc_*` | memory of the C allocator (in use, free, mmapped) |
 | `rn_ledger_lite_*` | consensus commits waiting for the database, prepares and votes withheld |
@@ -109,4 +110,5 @@ keystore.
 | `registered for the primary's validator` / `registered for another validator` | the lite validator's key is registered for another validator: check the keystore and the registration |
 | `LOCK` error at the start | a second lite validator uses the same `db.location` |
 | restarts at regular intervals | memory limit reached: check `JAVA_OPTS`, `lite.malloc_trim_interval_s`, `MemoryMax` |
+| `Lite validator: a prepare was withheld, the database view did not match` | executing the ancestors of a vertex on the current database view did not give the state the vertex builds on. The lite validator does not vote for that vertex, drops its execution cache and catches up at once; nothing to do if it happens rarely. If it goes on for 60 s, the lite validator stops (`Prepares have not matched the database view …`, exit 255) and systemd restarts it, which re-opens the database. Releases up to `v1.4.0.0-lite.1` stopped at once in this case (`panicked at … preparation.rs … after ancestor transactions does not match`) |
 | status `UP` but no proposals | not in the active validator set, or the key does not match the registration (`registered public key … doesn't match`) |

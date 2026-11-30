@@ -268,7 +268,7 @@ public class REv2StateComputer implements StateComputerLedger.StateComputer {
                 roundDetails.roundProposer().getValidatorAddress(),
                 roundDetails.proposerTimestampMs()));
 
-    var result = stateComputer.prepare(prepareRequest);
+    var result = executePrepare(prepareRequest);
     var committableTransactions =
         result.committed().stream()
             .map(REv2ExecutedTransaction::new)
@@ -288,6 +288,16 @@ public class REv2StateComputer implements StateComputerLedger.StateComputer {
         nextEpoch,
         nextProtocolVersion,
         ledgerHashes);
+  }
+
+  /**
+   * Runs the given prepare request.
+   *
+   * <p>A lite validator overrides this: its database view comes from another node, so a state
+   * mismatch withholds the vertex instead of stopping the process.
+   */
+  protected PrepareResult executePrepare(PrepareRequest prepareRequest) {
+    return stateComputer.prepare(prepareRequest);
   }
 
   /**

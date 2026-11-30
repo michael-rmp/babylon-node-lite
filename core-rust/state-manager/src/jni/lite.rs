@@ -106,6 +106,37 @@ extern "system" fn Java_com_radixdlt_lite_RustLiteFollower_catchUp(
     )
 }
 
+/// Lite validator: prepares a vertex (see `StateManager::lite_prepare()`). Unlike
+/// `RustStateComputer.prepare`, a state mismatch is returned as an error (to withhold the vertex)
+/// instead of a panic.
+///
+/// Panics (i.e. throws to Java) if the environment was not created by `initLite`.
+#[no_mangle]
+extern "system" fn Java_com_radixdlt_lite_RustLiteFollower_prepare(
+    env: JNIEnv,
+    _class: JClass,
+    j_node_rust_env: JObject,
+    request_payload: jbyteArray,
+) -> jbyteArray {
+    jni_sbor_coded_call(
+        &env,
+        request_payload,
+        |prepare_request: PrepareRequest| -> Result<PrepareResult, String> {
+            let (state_manager, follow_state) = {
+                let node_rust_env = JNINodeRustEnvironment::get(&env, j_node_rust_env);
+                let follow_state = node_rust_env
+                    .lite_follow_state
+                    .clone()
+                    .expect("prepare is only available in a lite validator environment");
+                (node_rust_env.state_manager.clone(), follow_state)
+            };
+            // Prepares and catch-ups run under the ledger lock in Java, so this never waits.
+            let mut follow_state = follow_state.lock().unwrap();
+            state_manager.lite_prepare(&mut follow_state, prepare_request)
+        },
+    )
+}
+
 /// Lite validator: returns the free memory of the C allocator to the system (see
 /// `lite::lite_trim_memory()`). Returns whether any memory was released.
 #[no_mangle]

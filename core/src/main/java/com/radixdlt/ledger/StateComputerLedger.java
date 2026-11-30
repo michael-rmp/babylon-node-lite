@@ -81,6 +81,7 @@ import com.radixdlt.crypto.Hasher;
 import com.radixdlt.environment.EventProcessor;
 import com.radixdlt.environment.RemoteEventProcessor;
 import com.radixdlt.lang.Option;
+import com.radixdlt.lite.LiteRetryLaterException;
 import com.radixdlt.mempool.MempoolAdd;
 import com.radixdlt.monitoring.Metrics;
 import com.radixdlt.p2p.NodeId;
@@ -347,13 +348,20 @@ public final class StateComputerLedger implements Ledger, ProposalGenerator {
         }
       }
 
-      result =
-          this.stateComputer.prepare(
-              latestLedgerHashes,
-              verticesInExtension,
-              parentHeader.getHashes(),
-              vertex.getTransactions(),
-              RoundDetails.fromVertex(vertexWithHash));
+      try {
+        result =
+            this.stateComputer.prepare(
+                latestLedgerHashes,
+                verticesInExtension,
+                parentHeader.getHashes(),
+                vertex.getTransactions(),
+                RoundDetails.fromVertex(vertexWithHash));
+      } catch (LiteRetryLaterException e) {
+        // Lite validator: the database view did not lead to the expected state (see
+        // LiteStateComputer#executePrepare); the vertex is withheld, like a stale one.
+        log.warn("Lite validator: {}", e.getMessage());
+        return Optional.empty();
+      }
     }
 
     final LedgerHeader ledgerHeader =

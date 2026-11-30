@@ -75,6 +75,8 @@ import com.radixdlt.monitoring.Metrics;
 import com.radixdlt.monitoring.Metrics.MethodId;
 import com.radixdlt.sbor.Natives;
 import com.radixdlt.statecomputer.commit.LedgerHashes;
+import com.radixdlt.statecomputer.commit.PrepareRequest;
+import com.radixdlt.statecomputer.commit.PrepareResult;
 import com.radixdlt.utils.UInt32;
 import com.radixdlt.utils.UInt64;
 
@@ -87,6 +89,7 @@ public final class RustLiteFollower {
       catchUpFunc;
   private final Natives.Call1<Tuple0, Boolean> trimMemoryFunc;
   private final Natives.Call1<UInt64, Option<LedgerHashes>> ledgerHashesAtFunc;
+  private final Natives.Call1<PrepareRequest, Result<PrepareResult, String>> prepareFunc;
 
   public RustLiteFollower(Metrics metrics, NodeRustEnvironment nodeRustEnvironment) {
     final var timer = metrics.stateManager().nativeCall();
@@ -102,6 +105,20 @@ public final class RustLiteFollower {
         Natives.builder(nodeRustEnvironment, RustLiteFollower::ledgerHashesAt)
             .measure(timer.label(new MethodId(RustLiteFollower.class, "ledgerHashesAt")))
             .build(new TypeToken<>() {});
+    this.prepareFunc =
+        Natives.builder(nodeRustEnvironment, RustLiteFollower::prepare)
+            .measure(timer.label(new MethodId(RustLiteFollower.class, "prepare")))
+            .build(new TypeToken<>() {});
+  }
+
+  /**
+   * Prepares a vertex like {@code RustStateComputer.prepare}, but returns an error instead of
+   * panicking if the current view does not lead to the states named in the request. In that case,
+   * the execution cache has been dropped and the next catch-up runs without postponement; the
+   * caller must withhold the vertex. Call this under the ledger lock, like a catch-up.
+   */
+  public Result<PrepareResult, String> prepare(PrepareRequest prepareRequest) {
+    return this.prepareFunc.call(prepareRequest);
   }
 
   /**
@@ -146,6 +163,8 @@ public final class RustLiteFollower {
   public Option<LedgerHashes> ledgerHashesAt(long stateVersion) {
     return this.ledgerHashesAtFunc.call(UInt64.fromNonNegativeLong(stateVersion));
   }
+
+  private static native byte[] prepare(NodeRustEnvironment nodeRustEnvironment, byte[] payload);
 
   private static native byte[] ledgerHashesAt(
       NodeRustEnvironment nodeRustEnvironment, byte[] payload);

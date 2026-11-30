@@ -12,13 +12,14 @@ node). The list of changed upstream files is in [NOTICE](../../NOTICE).
 | `core-rust/state-manager/src/store/rocks_db.rs` | opening the validator's database as a RocksDB secondary instance, its options |
 | `core-rust/node-common/src/store/rocks_db.rs` | view lock of the secondary (reads under a shared lock, catch-up under an exclusive one; secondaries have no snapshots), write block |
 | `core-rust/state-manager/src/store/wal_links.rs` | links to the validator's WAL files (inotify), cheap check whether the validator has written |
-| `core-rust/state-manager/src/lite.rs` | start checks, catch-up, consistency gate, following (`lite_follow`), updating caches and mempool after a catch-up |
+| `core-rust/state-manager/src/lite.rs` | start checks, catch-up, consistency gate, following (`lite_follow`), updating caches and mempool after a catch-up, preparing with a state mismatch as an error (`lite_prepare`) |
+| `core-rust/state-manager/src/transaction/preparation.rs` | `prepare_checked`: the checks of `prepare` as errors instead of panics (a standard node still panics) |
 | `core-rust/state-manager/src/jni/lite.rs`, `jni/node_rust_environment.rs` | JNI entry points |
 | `core-rust-bridge/…/lite/RustLiteFollower.java` | Java side of the follower |
 | `core/…/lite/LiteValidatorApplication.java` | entry point of the package; configuration checks |
 | `core/…/lite/LiteConfig.java` | `lite.*` settings |
 | `core/…/lite/LiteFollowerModule.java`, `LiteFollowerRunner.java`, `LiteLedgerFollower.java` | following the database, start check of the identity |
-| `core/…/lite/LiteStateManagerOverrideModule.java`, `LiteStateComputer.java`, `LiteDispatcherOverrideModule.java`, `LiteVertexStoreFile.java` | the Guice composition of a lite validator: no execution of commits, no ledger sync offered, own vertex store |
+| `core/…/lite/LiteStateManagerOverrideModule.java`, `LiteStateComputer.java`, `LiteDispatcherOverrideModule.java`, `LiteVertexStoreFile.java` | the Guice composition of a lite validator: no execution of commits, no ledger sync offered, own vertex store; a prepare on a mismatching view withholds the vertex (`LiteStateComputer.executePrepare`) |
 | `core/…/lite/LitePendingConsensusCommits.java`, `core/…/ledger/StateComputerLedger.java` | consensus commits that wait for the database, comparison of hashes, limit |
 | `core/…/lite/LiteIdentityGuard.java` | identity checks against the validator set (at the start and at every epoch change) |
 | `core/…/lite/LiteStartEpochVoteWithholding.java`, `core/…/consensus/liveness/Pacemaker.java` | no vote in the start epoch |

@@ -230,7 +230,8 @@ public final class LiteLedgerFollowerTest {
                 round -> null,
                 metrics,
                 new SelfValidatorInfo(ECKeyPair.generateNew().getPublicKey(), Optional.empty()),
-                initialProof);
+                initialProof,
+                new RustLiteFollower(metrics, liteEnvironment));
         final var ledger =
             new StateComputerLedger(
                 System::currentTimeMillis, initialProof, stateComputer, hasher, metrics);

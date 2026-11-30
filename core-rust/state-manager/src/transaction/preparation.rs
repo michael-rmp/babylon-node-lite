@@ -62,6 +62,8 @@
  * permissions under this License.
  */
 
+// Modified in 2026 by michael-rmp for the lite validator (babylon-node-lite), see NOTICE.
+
 use crate::prelude::*;
 
 pub struct Preparator {
@@ -269,6 +271,19 @@ impl Preparator {
     }
 
     pub fn prepare(&self, prepare_request: PrepareRequest) -> PrepareResult {
+        self.prepare_checked(prepare_request)
+            .unwrap_or_else(|mismatch| panic!("{}", mismatch))
+    }
+
+    /// Like [`Self::prepare()`], but returns an error instead of panicking when the database's
+    /// state does not lead to the states named in the request (before or after the ancestor
+    /// transactions). A regular node panics on this (its own database cannot disagree with what it
+    /// has itself prepared); a lite validator, whose database view comes from another node,
+    /// withholds the vertex instead (see `StateManager::lite_prepare()`).
+    pub fn prepare_checked(
+        &self,
+        prepare_request: PrepareRequest,
+    ) -> Result<PrepareResult, String> {
         //========================================================================================
         // NOTE:
         // In this method, "already prepared" transactions that live between the commit point and the current
@@ -282,11 +297,11 @@ impl Preparator {
             .start_series_execution(database.deref());
 
         if &prepare_request.committed_ledger_hashes != series_executor.latest_ledger_hashes() {
-            panic!(
+            return Err(format!(
                 "state {:?} from request does not match the current ledger state {:?}",
                 prepare_request.committed_ledger_hashes,
                 series_executor.latest_ledger_hashes()
-            );
+            ));
         }
 
         //========================================================================================
@@ -311,17 +326,21 @@ impl Preparator {
                 )
                 .expect("Ancestor transactions should be valid");
 
-            series_executor
-                .execute_and_update_state(&validated.executable, &validated.hashes, "ancestor")
-                .expect("ancestor transaction rejected");
+            if let Err(rejection) = series_executor.execute_and_update_state(
+                &validated.executable,
+                &validated.hashes,
+                "ancestor",
+            ) {
+                return Err(format!("ancestor transaction rejected: {:?}", rejection));
+            }
         }
 
         if &prepare_request.ancestor_ledger_hashes != series_executor.latest_ledger_hashes() {
-            panic!(
+            return Err(format!(
                 "State {:?} after ancestor transactions does not match the state {:?} from request",
                 series_executor.latest_ledger_hashes(),
                 prepare_request.ancestor_ledger_hashes,
-            );
+            ));
         }
 
         //========================================================================================
@@ -588,13 +607,13 @@ impl Preparator {
 
         let end_state = series_executor.finalize_series(BatchSituation::NonSystem);
 
-        PrepareResult {
+        Ok(PrepareResult {
             committed: committable_transactions,
             rejected: rejected_transactions,
             next_epoch: end_state.epoch_change.map(|ev| ev.into()),
             next_protocol_version: end_state.next_protocol_version,
             ledger_hashes: end_state.ledger_hashes,
-        }
+        })
     }
 
     pub fn prepare_known_valid_raw_user_transaction(

@@ -86,6 +86,7 @@ import com.radixdlt.ledger.StateComputerLedger.StateComputer;
 import com.radixdlt.ledger.StateComputerLedger.StateComputerPrepareResult;
 import com.radixdlt.lite.LiteMustHaltException;
 import com.radixdlt.lite.LitePendingConsensusCommits;
+import com.radixdlt.lite.LiteRetryLaterException;
 import com.radixdlt.monitoring.MetricsInitializer;
 import com.radixdlt.rev2.REv2ToConsensus;
 import com.radixdlt.serialization.DefaultSerialization;
@@ -301,6 +302,20 @@ public final class StateComputerLedgerLiteTest {
     consensusCommits(this.committedVertex);
     assertThatThrownBy(() -> primaryWrites(randomHashes()))
         .isInstanceOf(LiteMustHaltException.class);
+  }
+
+  @Test
+  public void a_prepare_on_a_mismatching_view_is_withheld_and_the_next_one_passes() {
+    consensusCommits(this.committedVertex);
+    doThrow(new LiteRetryLaterException("prepare withheld: state mismatch"))
+        .when(stateComputer)
+        .prepare(any(), anyList(), any(), any(), any());
+    assertThat(this.ledger.prepare(new LinkedList<>(), this.proposal)).isEmpty();
+
+    doReturn(new StateComputerPrepareResult(ImmutableList.of(), 0, randomHashes()))
+        .when(stateComputer)
+        .prepare(any(), anyList(), any(), any(), any());
+    assertThat(this.ledger.prepare(new LinkedList<>(), this.proposal)).isPresent();
   }
 
   @Test
