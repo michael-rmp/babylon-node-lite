@@ -277,7 +277,7 @@ impl Preparator {
 
     /// Like [`Self::prepare()`], but returns an error instead of panicking when the database's
     /// state does not lead to the states named in the request (before or after the ancestor
-    /// transactions). A regular node panics on this (its own database cannot disagree with what it
+    /// transactions), or when the round update is rejected or fails on it. A regular node panics on this (its own database cannot disagree with what it
     /// has itself prepared); a lite validator, whose database view comes from another node,
     /// withholds the vertex instead (see `StateManager::lite_prepare()`).
     pub fn prepare_checked(
@@ -374,13 +374,19 @@ impl Preparator {
             .check_pre_execution(transaction_size)
             .expect("round update transaction should fit inside of empty vertex");
 
-        let round_update_result = series_executor
-            .execute_and_update_state(
-                &validated_round_update.executable,
-                &validated_round_update.hashes,
-                "round update",
-            )
-            .expect("round update rejected");
+        // A round update which is rejected or fails means, like a mismatching state above, that
+        // the database's state is not the one the request was prepared on (seen on a lite
+        // validator: a consensus manager at a round of the previous epoch).
+        let round_update_result = match series_executor.execute_and_update_state(
+            &validated_round_update.executable,
+            &validated_round_update.hashes,
+            "round update",
+        ) {
+            Ok(result) => result,
+            Err(rejection) => {
+                return Err(format!("round update rejected: {:?}", rejection));
+            }
+        };
 
         vertex_limits_tracker
             .try_next_transaction(
@@ -392,7 +398,19 @@ impl Preparator {
             )
             .expect("round update transaction should not trigger vertex limits");
 
-        round_update_result.expect_success("round update");
+        if let DetailedTransactionOutcome::Failure(error) =
+            &round_update_result.local_receipt.local_execution.outcome
+        {
+            // The same message as `ProcessedCommitResult::expect_success()`:
+            return Err(format!(
+                "round update (ledger hash: {}) failed: {:?}",
+                round_update_result
+                    .hash_structures_diff
+                    .ledger_hashes
+                    .transaction_root,
+                error.to_string(NO_NETWORK)
+            ));
+        }
 
         committable_transactions.push(CommittableTransaction {
             index: None,

@@ -177,8 +177,9 @@ pub enum LiteCatchUpError {
 }
 
 /// The consistency gate: the top state version must be the same in the proofs, the transactions and
-/// the transaction identifiers, the proof's hashes must be those of the top transaction, and the
-/// state tree must not have a root of a later state version.
+/// the transaction identifiers, the proof's hashes must be those of the top transaction, the
+/// state tree must not have a root of a later state version, and the consensus manager's substate
+/// must show the epoch and round of the proof.
 ///
 /// The primary writes a commit as one atomic batch, so this is expected to always hold. It is
 /// checked anyway, since everything a lite validator signs is derived from this view.
@@ -220,6 +221,29 @@ pub fn lite_consistent_view(database: &ActualStateManagerDatabase) -> Result<Lit
             header.state_version.number() + 1,
             header.state_version.number()
         ));
+    }
+    // The substates must be those of the proof's commit: every consensus commit ends with a round
+    // update (or an epoch change), which writes the consensus manager's epoch and round, so a
+    // substates column family behind or ahead of the proof's shows another epoch or round. (Seen
+    // on mainnet: a view whose consensus manager was still at round 746 of the epoch which its
+    // proof had already ended.) Proofs of other origins (genesis, protocol updates) do not carry
+    // the consensus manager's round, so they are not checked here.
+    if let LedgerProofOrigin::Consensus { .. } = proof.origin {
+        let expected = match &header.next_epoch {
+            Some(next_epoch) => (next_epoch.epoch, Round::zero()),
+            None => (header.epoch, header.round),
+        };
+        let actual = database.get_epoch_and_round();
+        if actual != expected {
+            return Err(format!(
+                "the substates show epoch {} round {}, the proof at state version {} expects epoch {} round {}",
+                actual.0.number(),
+                actual.1.number(),
+                header.state_version.number(),
+                expected.0.number(),
+                expected.1.number()
+            ));
+        }
     }
     Ok(LiteView {
         state_version: header.state_version,
@@ -543,7 +567,7 @@ impl StateManager {
         gate_retries: u32,
     ) -> Result<LiteView, LiteCatchUpError> {
         let mut last_gate_failure = String::new();
-        for _ in 0..=gate_retries {
+        for attempt in 0..=gate_retries {
             database
                 .catch_up_with_primary()
                 .map_err(|error| LiteCatchUpError::CatchUpFailed(error.to_string()))?;
@@ -569,6 +593,12 @@ impl StateManager {
                     return Ok(view);
                 }
                 Err(reason) => {
+                    warn!(
+                        "Lite validator: the database view is not consistent (attempt {} of {}): {}",
+                        attempt + 1,
+                        gate_retries + 1,
+                        reason
+                    );
                     last_gate_failure = reason;
                     // E.g. the link to a WAL file which the primary has just started is not there
                     // yet: give it a moment.
@@ -891,6 +921,148 @@ mod tests {
             state.metrics.as_ref().unwrap().inconsistent_prepares.get(),
             1
         );
+    }
+
+    /// A request whose round update cannot run on the state it names: its round does not move
+    /// forward (as on mainnet on 2026-12-07, when the view's consensus manager was still at a
+    /// round of the previous epoch).
+    fn backwards_round_request(state_manager: &StateManager) -> PrepareRequest {
+        let mut request = next_round_update_request(state_manager);
+        request.round_history.round = Round::of(request.round_history.round.number() - 1);
+        request
+    }
+
+    #[test]
+    #[should_panic(expected = "round update (ledger hash")]
+    fn a_regular_prepare_still_panics_on_a_failing_round_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = create_bootstrapped_state_manager(
+            StateManagerConfig::new_for_testing(dir.path().join("primary").to_str().unwrap()),
+            BabylonSettings::test_default(),
+        );
+        prepare_and_commit_round_update(&primary);
+        primary
+            .preparator
+            .prepare(backwards_round_request(&primary));
+    }
+
+    #[test]
+    fn lite_withholds_a_prepare_whose_round_update_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary");
+        let primary = create_bootstrapped_state_manager(
+            StateManagerConfig::new_for_testing(primary_path.to_str().unwrap()),
+            BabylonSettings::test_default(),
+        );
+        for _ in 0..3 {
+            prepare_and_commit_round_update(&primary);
+        }
+        let lite = new_lite(&primary_path, &dir.path().join("secondary"));
+        let mut state = LiteFollowState::new(&MetricRegistry::new());
+        lite.lite_follow(&mut state, 0, Duration::ZERO, Duration::from_secs(3600))
+            .unwrap();
+
+        let failure = lite
+            .lite_prepare(&mut state, backwards_round_request(&lite))
+            .unwrap_err();
+        assert!(failure.contains("InvalidRoundUpdate"), "{}", failure);
+        assert_eq!(
+            state.metrics.as_ref().unwrap().inconsistent_prepares.get(),
+            1
+        );
+        assert!(state.last_catch_up.is_none());
+
+        // Nothing of the failed round update stays behind:
+        let prepared = lite
+            .lite_prepare(&mut state, next_round_update_request(&lite))
+            .unwrap();
+        assert_eq!(
+            prepared.ledger_hashes,
+            prepare_next_round_update(&primary).ledger_hashes
+        );
+    }
+
+    /// Commits the next round update on the given node, under a proof which names another round
+    /// than the one the round update has written.
+    fn commit_next_round_update_under_proof_of_round(state_manager: &StateManager, round: Round) {
+        let request = next_round_update_request(state_manager);
+        let epoch = request.round_history.epoch;
+        let prepared = state_manager.preparator.prepare(request);
+        let database = state_manager.database.access_direct();
+        let latest_proof = database.get_latest_proof().unwrap();
+        let (top_state_version, _) = database.get_top_transaction_identifiers().unwrap();
+        drop(database);
+        state_manager
+            .committer
+            .commit(CommitRequest {
+                transactions: prepared.committed.iter().map(|p| p.raw.clone()).collect(),
+                proof: LedgerProof {
+                    ledger_header: LedgerHeader {
+                        epoch,
+                        round,
+                        state_version: top_state_version.next().unwrap(),
+                        hashes: prepared.ledger_hashes,
+                        consensus_parent_round_timestamp_ms: latest_proof
+                            .ledger_header
+                            .consensus_parent_round_timestamp_ms,
+                        proposer_timestamp_ms: latest_proof.ledger_header.proposer_timestamp_ms,
+                        next_epoch: prepared.next_epoch.clone(),
+                        next_protocol_version: prepared.next_protocol_version.clone(),
+                    },
+                    origin: LedgerProofOrigin::Consensus {
+                        opaque: Hash([0u8; 32]),
+                        timestamped_signatures: vec![],
+                    },
+                },
+                vertex_store: None,
+                self_validator_id: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_gate_refuses_substates_which_do_not_match_the_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary");
+        let primary = create_bootstrapped_state_manager(
+            StateManagerConfig::new_for_testing(primary_path.to_str().unwrap()),
+            // Long epochs, so that the proofs below do not change the epoch:
+            BabylonSettings::test_default().with_consensus_manager_config(
+                ConsensusManagerConfig::test_default().with_epoch_change_condition(
+                    EpochChangeCondition {
+                        min_round_count: 100,
+                        max_round_count: 100,
+                        target_duration_millis: 0,
+                    },
+                ),
+            ),
+        );
+        for _ in 0..3 {
+            prepare_and_commit_round_update(&primary);
+        }
+        let lite = new_lite(&primary_path, &dir.path().join("secondary"));
+        // Within an epoch, a regular proof passes (its round is the consensus manager's):
+        let view = lite.lite_catch_up(None, 0).unwrap();
+        assert_eq!(view.next_epoch, None);
+
+        // The consensus manager is at the round after the proof's, as if the substates were one
+        // commit ahead of the proof:
+        let proof_round = primary
+            .database
+            .access_direct()
+            .get_latest_proof()
+            .unwrap()
+            .ledger_header
+            .round;
+        commit_next_round_update_under_proof_of_round(&primary, proof_round);
+        let refusal = lite_consistent_view(primary.database.access_direct().deref()).unwrap_err();
+        assert!(refusal.contains("the substates show epoch"), "{}", refusal);
+        match lite.lite_catch_up(Some(&view), 0) {
+            Err(LiteCatchUpError::InconsistentView(reason)) => {
+                assert!(reason.contains("the substates show epoch"), "{}", reason)
+            }
+            other => panic!("expected an inconsistent view, got {:?}", other),
+        }
     }
 
     #[test]

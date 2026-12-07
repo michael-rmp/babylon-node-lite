@@ -87,7 +87,7 @@ Measured there:
 | state version | equal to the validator's in nearly all samples, otherwise a few versions behind |
 | validator `missed_count` | 0 throughout |
 | memory | see [OPERATIONS.md](OPERATIONS.md#memory); without `malloc_trim` the process reached a 4 GB limit after ~15 h, with it the native part stays without trend |
-| restarts | one in the first 8 days as a validator (`v1.4.0.0-lite.1`), see below |
+| restarts | one in the first 8 days as a validator (`v1.4.0.0-lite.1`), one after 7 days with `v1.4.0.0-lite.2`, see below |
 
 On 2026-11-29, after 8 days without a restart, the lite validator stopped once (exit 255) and was
 restarted by systemd 2 minutes later. Preparing a vertex, it executed the vertex's ancestors on its
@@ -99,6 +99,15 @@ database (RocksDB column families) at different points for a moment, which the c
 not check. Since then, such a mismatch withholds the vertex and triggers an immediate catch-up
 instead of stopping the process, and the gate also refuses a view whose state tree is ahead of its
 proof (see [OPERATIONS.md](OPERATIONS.md#troubleshooting)).
+
+On 2026-12-07, with `v1.4.0.0-lite.2`, it stopped again (exit 255, restarted 2 minutes later), in
+an epoch of mainnet with many timeouts (rounds up to ~750). Preparing round 1 of the next epoch, its
+round update failed with `InvalidRoundUpdate { from: Round(746), to: Round(1) }`: the view's proof
+and ledger hashes were already those after the epoch change, but its substates still showed the
+consensus manager at round 746 of the previous epoch. This confirms the cause assumed above: the
+substates column family was behind the proof's. Since `v1.4.0.0-lite.3`, the consistency gate also
+compares the consensus manager's epoch and round with the proof (every consensus commit writes
+them), and a failing round update withholds the vertex like a state mismatch.
 
 ## Not tested
 
