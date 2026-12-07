@@ -178,8 +178,9 @@ pub enum LiteCatchUpError {
 
 /// The consistency gate: the top state version must be the same in the proofs, the transactions and
 /// the transaction identifiers, the proof's hashes must be those of the top transaction, the
-/// state tree must not have a root of a later state version, and the consensus manager's substate
-/// must show the epoch and round of the proof.
+/// state tree and the accumulator trees must be at the proof's state version (for a consensus proof:
+/// present there, and in any case not beyond), and the consensus manager's substate must show the
+/// epoch and round of the proof.
 ///
 /// The primary writes a commit as one atomic batch, so this is expected to always hold. It is
 /// checked anyway, since everything a lite validator signs is derived from this view.
@@ -222,6 +223,29 @@ pub fn lite_consistent_view(database: &ActualStateManagerDatabase) -> Result<Lit
             header.state_version.number()
         ));
     }
+    // The same for the slices of the transaction and receipt accumulator trees, which every commit
+    // writes at its last state version:
+    let next_version = header
+        .state_version
+        .next()
+        .map_err(|error| format!("{error:?}"))?;
+    if ReadableAccuTreeStore::<StateVersion, TransactionTreeHash>::get_tree_slice(
+        database,
+        &next_version,
+    )
+    .is_some()
+        || ReadableAccuTreeStore::<StateVersion, ReceiptTreeHash>::get_tree_slice(
+            database,
+            &next_version,
+        )
+        .is_some()
+    {
+        return Err(format!(
+            "the accumulator trees have a slice of state version {}, the proof is at {}",
+            next_version.number(),
+            header.state_version.number()
+        ));
+    }
     // The substates must be those of the proof's commit: every consensus commit ends with a round
     // update (or an epoch change), which writes the consensus manager's epoch and round, so a
     // substates column family behind or ahead of the proof's shows another epoch or round. (Seen
@@ -229,6 +253,34 @@ pub fn lite_consistent_view(database: &ActualStateManagerDatabase) -> Result<Lit
     // proof had already ended.) Proofs of other origins (genesis, protocol updates) do not carry
     // the consensus manager's round, so they are not checked here.
     if let LedgerProofOrigin::Consensus { .. } = proof.origin {
+        // Nor may the trees be behind the proof: its commit has written a root of the state tree
+        // (the round update changes the state) and a slice of each accumulator tree at its state
+        // version. Preparing on top of a view without them would fail (a missing slice panics) or
+        // give wrong hashes.
+        let root_key =
+            StoredTreeNodeKey::new(header.state_version.number(), NibblePath::new_even(vec![]));
+        if database.get_node(&root_key).is_none() {
+            return Err(format!(
+                "the state tree has no root of the proof's state version {}",
+                header.state_version.number()
+            ));
+        }
+        if ReadableAccuTreeStore::<StateVersion, TransactionTreeHash>::get_tree_slice(
+            database,
+            &header.state_version,
+        )
+        .is_none()
+            || ReadableAccuTreeStore::<StateVersion, ReceiptTreeHash>::get_tree_slice(
+                database,
+                &header.state_version,
+            )
+            .is_none()
+        {
+            return Err(format!(
+                "the accumulator trees have no slice of the proof's state version {}",
+                header.state_version.number()
+            ));
+        }
         let expected = match &header.next_epoch {
             Some(next_epoch) => (next_epoch.epoch, Round::zero()),
             None => (header.epoch, header.round),

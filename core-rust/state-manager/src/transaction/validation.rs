@@ -1,3 +1,5 @@
+// Modified in 2026 by michael-rmp for the lite validator (babylon-node-lite), see NOTICE.
+
 use crate::prelude::*;
 
 pub trait LedgerTransactionValidationErrorExtensions {
@@ -72,8 +74,12 @@ impl CommittabilityValidator {
         let database = self.database.snapshot();
         let executed_at_state_version = database.max_state_version();
 
-        let existing =
-            database.get_txn_state_version_by_identifier(&user_hashes.transaction_intent_hash);
+        // An index entry above the top state version is ignored: a lite validator's database view
+        // can show an index a moment ahead of the transactions (see `lite_consistent_view()`),
+        // whereas on a regular node this never happens.
+        let existing = database
+            .get_txn_state_version_by_identifier(&user_hashes.transaction_intent_hash)
+            .filter(|state_version| *state_version <= executed_at_state_version);
 
         if let Some(state_version) = existing {
             let committed_transaction_identifiers = database

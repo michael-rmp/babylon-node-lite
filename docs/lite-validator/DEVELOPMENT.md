@@ -14,6 +14,7 @@ node). The list of changed upstream files is in [NOTICE](../../NOTICE).
 | `core-rust/state-manager/src/store/wal_links.rs` | links to the validator's WAL files (inotify), cheap check whether the validator has written |
 | `core-rust/state-manager/src/lite.rs` | start checks, catch-up, consistency gate, following (`lite_follow`), updating caches and mempool after a catch-up, preparing with a state mismatch as an error (`lite_prepare`) |
 | `core-rust/state-manager/src/transaction/preparation.rs` | `prepare_checked`: the checks of `prepare` (states before and after the ancestors, the round update) as errors instead of panics (a standard node still panics) |
+| `core-rust/state-manager/src/transaction/validation.rs` | the mempool's check for an already committed transaction ignores an index entry above the top state version |
 | `core-rust/state-manager/src/jni/lite.rs`, `jni/node_rust_environment.rs` | JNI entry points |
 | `core-rust-bridge/…/lite/RustLiteFollower.java` | Java side of the follower |
 | `core/…/lite/LiteValidatorApplication.java` | entry point of the package; configuration checks |

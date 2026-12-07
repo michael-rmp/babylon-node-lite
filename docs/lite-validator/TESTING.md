@@ -107,7 +107,9 @@ and ledger hashes were already those after the epoch change, but its substates s
 consensus manager at round 746 of the previous epoch. This confirms the cause assumed above: the
 substates column family was behind the proof's. Since `v1.4.0.0-lite.3`, the consistency gate also
 compares the consensus manager's epoch and round with the proof (every consensus commit writes
-them), and a failing round update withholds the vertex like a state mismatch.
+them) and checks that the state tree and the accumulator trees are exactly at the proof's state
+version; a failing round update withholds the vertex like a state mismatch, and the mempool ignores
+an index entry above the view's top state version.
 
 ## Not tested
 

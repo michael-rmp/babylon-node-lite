@@ -34,6 +34,7 @@ shown by `git diff v1.4.0.0`):
   core-rust/state-manager/src/store/mod.rs
   core-rust/state-manager/src/store/rocks_db.rs
   core-rust/state-manager/src/transaction/preparation.rs
+  core-rust/state-manager/src/transaction/validation.rs
   core/build.gradle
   core/src/main/java/com/radixdlt/RadixNodeApplication.java
   core/src/main/java/com/radixdlt/RadixNodeModule.java
