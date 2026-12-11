@@ -35,6 +35,7 @@ Metrics of the lite validator (Prometheus, port 3345):
 | `rn_lite_catch_ups_total`, `rn_lite_catch_up_seconds` | catch-ups with the validator's database and their time |
 | `rn_lite_view_changes_total` | catch-ups that showed a new ledger state |
 | `rn_lite_inconsistent_prepares_total` | vertices not prepared because the database view did not lead to the expected state (see below); should stay 0 or grow very rarely |
+| `rn_lite_inconsistent_views_total`, `rn_lite_inconsistent_view_seconds` | catch-ups whose view was inconsistent at first, and how long the consistency gate waited for a consistent one (see below); a few per day, mostly well below a second |
 | `rn_lite_rocksdb_*` | memory of the RocksDB secondary (block cache, memtables, table readers, live versions) |
 | `rn_lite_malloc_*` | memory of the C allocator (in use, free, mmapped) |
 | `rn_ledger_lite_*` | consensus commits waiting for the database, prepares and votes withheld |
@@ -64,9 +65,9 @@ needed.
 - **Reboot:** with the unit enabled, it starts after `babylon-node.service`. If it starts before
   the database is mounted, it ends with 255 and is restarted after 120 s.
 - **Disk:** keep enough free space on the validator's disk; the watchdog stops all lite
-  validators below `MIN_FREE_GB`. The lite validator's own `data` directory needs up to ~2.5 GB:
-  almost all of it is the write-ahead log of the P2P address book, which swings between a few
-  hundred MB and ~2.5 GB and is freed again by RocksDB. The standard node does the same (same
+  validators below `MIN_FREE_GB`. The lite validator's own `data` directory needs up to ~4 GB:
+  almost all of it is the write-ahead log of the P2P address book, which swings over the day
+  between ~100 MB and ~4 GB (mainnet, December 2026) and is freed again by RocksDB. The standard node does the same (same
   code); on a compressing file system such as ZFS, `du` shows only a fraction of it.
 
 ## Moving a validator with a key change
@@ -92,7 +93,8 @@ keystore.
 
 - At a protocol update, the lite validator stops when the standard node executes the update
   (`Lite validator stops: The primary node is executing a protocol update …`, exit 255) and is
-  restarted by systemd after 120 s. It is away for ~2–6 minutes.
+  restarted by systemd after 120 s. It is away for ~9 minutes (120 s, then ~7 minutes to open the
+  database, see [INSTALL.md](INSTALL.md)).
 - A new node release may come with a protocol update or a changed database format. Build a
   lite package from the matching release and update both nodes together
   ([INSTALL.md](INSTALL.md), step 7). Do not run a lite validator of an older release against a
@@ -111,5 +113,5 @@ keystore.
 | `LOCK` error at the start | a second lite validator uses the same `db.location` |
 | restarts at regular intervals | memory limit reached: check `JAVA_OPTS`, `lite.malloc_trim_interval_s`, `MemoryMax` |
 | `Lite validator: a prepare was withheld, the database view did not match` | executing the ancestors of a vertex on the current database view did not give the state the vertex builds on. The lite validator does not vote for that vertex, drops its execution cache and catches up at once; nothing to do if it happens rarely. If it goes on for 60 s, the lite validator stops (`Prepares have not matched the database view …`, exit 255) and systemd restarts it, which re-opens the database. Releases up to `v1.4.0.0-lite.1` stopped at once in this case (`panicked at … preparation.rs … after ancestor transactions does not match`). Since `v1.4.0.0-lite.3`, a round update which fails on the view (`round update … failed: … InvalidRoundUpdate …`) is handled the same way; `v1.4.0.0-lite.2` stopped at once (`panicked at … result.rs`) |
-| `Lite validator: the database view is not consistent (attempt … of …)` | right after a catch-up, the database showed parts of different commits (e.g. `the substates show epoch … round …, the proof … expects …`, or a state tree or accumulator tree that is not at the proof's state version). The lite validator catches up again at once (`lite.gate_retries` times); nothing to do if it happens rarely. If the view stays inconsistent, it stops (`The primary's database shows an inconsistent state`, exit 255) and systemd restarts it |
+| `Lite validator: the database view is not consistent: …` | right after a catch-up, the database showed parts of different commits (e.g. `the substates show epoch … round …, the proof … expects …`, or a state tree or accumulator tree that is not at the proof's state version). Known cause: the validator flushed a single column family (`substates`, every few hours) right after commits that the lite validator had not read yet; RocksDB's secondary then shows that column family before those commits until the validator's next commit (see [TESTING.md](TESTING.md)). The lite validator does not use the view, does not vote, and catches up again every 50 ms; `… is consistent again after …` follows, normally within a second. Nothing to do. During a long stall of the network (no commit), `… still inconsistent after …` repeats every 10 s; after `lite.gate_max_wait_s` it stops (`The primary's database shows an inconsistent state`, exit 255) and systemd restarts it. Up to `v1.4.0.0-lite.3`, the message read `(attempt … of …)` and the process stopped after `lite.gate_retries` attempts (~2 s) |
 | status `UP` but no proposals | not in the active validator set, or the key does not match the registration (`registered public key … doesn't match`) |

@@ -68,6 +68,7 @@ import com.google.common.base.Preconditions;
 import com.radixdlt.utils.properties.RuntimeProperties;
 import java.util.Optional;
 import java.util.Set;
+import org.apache.logging.log4j.LogManager;
 
 /**
  * The configuration of a lite validator. A node is a lite validator if and only if {@link
@@ -86,7 +87,8 @@ import java.util.Set;
  * @param walLinks whether to keep links to the primary's WAL files in the own directory; without
  *     them, every catch-up lists the primary's whole database directory (~100 ms on mainnet)
  * @param followIntervalMs how often to look for new commits in the primary's database
- * @param gateRetries how often to catch up again when the database shows an inconsistent state
+ * @param gateMaxWaitS for how long to catch up again (and not vote) while the database shows an
+ *     inconsistent state; afterwards, this process stops (and is restarted)
  * @param maxConsecutiveFailures after how many failed attempts in a row this process stops
  * @param maxPendingCommitted above this number of vertices which this node's consensus has
  *     committed, but the primary's database does not show yet, this node does not vote
@@ -104,12 +106,18 @@ public record LiteConfig(
     long checkIntervalMs,
     long minFollowIntervalMs,
     long followIntervalMs,
-    int gateRetries,
+    int gateMaxWaitS,
     int maxConsecutiveFailures,
     int maxPendingCommitted,
     String primaryValidatorAddress,
     int mallocTrimIntervalS) {
   public static final String PRIMARY_STATE_MANAGER_PATH_KEY = "lite.primary_state_manager_path";
+
+  /**
+   * Replaced by {@code lite.gate_max_wait_s} in v1.4.0.0-lite.4; still accepted (with a warning),
+   * so that an existing configuration keeps working.
+   */
+  public static final String GATE_RETRIES_KEY = "lite.gate_retries";
 
   /** All configuration keys of a lite validator; any other {@code lite.*} key is a mistake. */
   public static final Set<String> KEYS =
@@ -122,7 +130,8 @@ public record LiteConfig(
           "lite.check_interval_ms",
           "lite.min_follow_interval_ms",
           "lite.follow_interval_ms",
-          "lite.gate_retries",
+          "lite.gate_max_wait_s",
+          GATE_RETRIES_KEY,
           "lite.max_consecutive_failures",
           "lite.max_pending_committed",
           "lite.primary_validator_address",
@@ -144,7 +153,15 @@ public record LiteConfig(
     final var checkIntervalMs = properties.get("lite.check_interval_ms", 50L);
     final var minFollowIntervalMs = properties.get("lite.min_follow_interval_ms", 500L);
     final var followIntervalMs = properties.get("lite.follow_interval_ms", 1000L);
-    final var gateRetries = properties.get("lite.gate_retries", 20);
+    final var gateMaxWaitS = properties.get("lite.gate_max_wait_s", 60);
+    if (properties.keys().contains(GATE_RETRIES_KEY)) {
+      LogManager.getLogger(LiteConfig.class)
+          .warn(
+              "{} is no longer used (since v1.4.0.0-lite.4): the consistency gate now waits for up"
+                  + " to lite.gate_max_wait_s ({} s). Please remove it from the configuration.",
+              GATE_RETRIES_KEY,
+              gateMaxWaitS);
+    }
     final var maxConsecutiveFailures = properties.get("lite.max_consecutive_failures", 30);
     final var maxPendingCommitted = properties.get("lite.max_pending_committed", 50);
     final var primaryValidatorAddress = properties.get("lite.primary_validator_address", "").trim();
@@ -172,7 +189,9 @@ public record LiteConfig(
         minFollowIntervalMs,
         followIntervalMs);
     Preconditions.checkArgument(
-        gateRetries >= 0, "lite.gate_retries must not be negative: %s", gateRetries);
+        gateMaxWaitS >= 0 && gateMaxWaitS <= 600,
+        "lite.gate_max_wait_s must be between 0 and 600: %s",
+        gateMaxWaitS);
     Preconditions.checkArgument(
         maxConsecutiveFailures >= 1,
         "lite.max_consecutive_failures must be positive: %s",
@@ -195,7 +214,7 @@ public record LiteConfig(
             checkIntervalMs,
             minFollowIntervalMs,
             followIntervalMs,
-            gateRetries,
+            gateMaxWaitS,
             maxConsecutiveFailures,
             maxPendingCommitted,
             primaryValidatorAddress,

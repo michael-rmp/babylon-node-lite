@@ -387,6 +387,15 @@ impl ActualStateManagerDatabase {
         self.rocks.try_catch_up_with_primary_checked()
     }
 
+    /// Tests only: flushes the `substates` column family alone (and so starts a new WAL file), as
+    /// RocksDB does when that column family's memtable is full.
+    #[cfg(test)]
+    pub fn flush_only_substates(&self) {
+        let db = &self.rocks.db;
+        db.flush_cf(db.cf_handle(SubstatesCf::NAME).unwrap())
+            .unwrap();
+    }
+
     /// Lite validator: see [`DirectRocks::lock_view_for_catch_up()`].
     pub fn lock_view_for_catch_up(&self, timeout: std::time::Duration) -> Option<impl Sized + '_> {
         self.rocks.lock_view_for_catch_up(timeout)

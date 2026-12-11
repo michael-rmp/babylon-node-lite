@@ -241,7 +241,7 @@ public final class LiteLedgerFollowerTest {
                 new RustLiteFollower(metrics, liteEnvironment),
                 liteStore,
                 LedgerSyncLimitsConfig.defaults(),
-                3,
+                1_000,
                 0,
                 // A catch-up may be postponed for a long time: the test only passes if the
                 // writes of the validator are noticed without it.

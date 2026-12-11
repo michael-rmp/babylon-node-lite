@@ -203,7 +203,7 @@ public final class LiteFollowerModule extends AbstractModule {
         rustLiteFollower,
         transactionStore,
         limitsConfig,
-        this.liteConfig.gateRetries(),
+        this.liteConfig.gateMaxWaitS() * 1000,
         (int) this.liteConfig.minFollowIntervalMs(),
         (int) this.liteConfig.followIntervalMs(),
         pendingConsensusCommits::awaitsEpochChange);

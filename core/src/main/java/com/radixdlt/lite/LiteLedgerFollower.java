@@ -82,7 +82,7 @@ public final class LiteLedgerFollower {
   private final RustLiteFollower rustLiteFollower;
   private final REv2TransactionAndProofStore transactionStore;
   private final LedgerSyncLimitsConfig limitsConfig;
-  private final int gateRetries;
+  private final int gateMaxWaitMs;
   private final int minIntervalMs;
   private final int maxPostponementMs;
   private final BooleanSupplier urgent;
@@ -92,7 +92,7 @@ public final class LiteLedgerFollower {
       RustLiteFollower rustLiteFollower,
       REv2TransactionAndProofStore transactionStore,
       LedgerSyncLimitsConfig limitsConfig,
-      int gateRetries,
+      int gateMaxWaitMs,
       int minIntervalMs,
       int maxPostponementMs,
       BooleanSupplier urgent) {
@@ -100,7 +100,7 @@ public final class LiteLedgerFollower {
     this.rustLiteFollower = Objects.requireNonNull(rustLiteFollower);
     this.transactionStore = Objects.requireNonNull(transactionStore);
     this.limitsConfig = Objects.requireNonNull(limitsConfig);
-    this.gateRetries = gateRetries;
+    this.gateMaxWaitMs = gateMaxWaitMs;
     this.minIntervalMs = minIntervalMs;
     this.maxPostponementMs = maxPostponementMs;
     this.urgent = Objects.requireNonNull(urgent);
@@ -125,7 +125,9 @@ public final class LiteLedgerFollower {
     final var urgent = this.urgent.getAsBoolean();
     return this.rustLiteFollower
         .catchUp(
-            this.gateRetries, urgent ? 0 : this.minIntervalMs, urgent ? 0 : this.maxPostponementMs)
+            this.gateMaxWaitMs,
+            urgent ? 0 : this.minIntervalMs,
+            urgent ? 0 : this.maxPostponementMs)
         .fold(
             topStateVersion -> topStateVersion.toLong(),
             error -> {
@@ -137,9 +139,10 @@ public final class LiteLedgerFollower {
     return switch (error) {
       case LiteCatchUpError.CatchUpFailed failed -> new LiteRetryLaterException(
           "Catching up with the primary's database failed: " + failed.message());
-        // The database view has moved, but could not be verified. It must not be used by
-        // anything, and nothing short of stopping guarantees that. A commit of the primary is one
-        // atomic write, so this is not expected to ever happen.
+        // The database view has moved, but stayed inconsistent for all of lite.gate_max_wait_s.
+        // It must not be used by anything, and nothing short of stopping guarantees that; a
+        // restart re-opens the primary's database. (The known cause clears with the primary's
+        // next commit, see StateManager::lite_move_view(), so this takes a long network stall.)
       case LiteCatchUpError.InconsistentView inconsistent -> new LiteMustStopException(
           "The primary's database shows an inconsistent state: " + inconsistent.message());
       case LiteCatchUpError.Diverged diverged -> new LiteMustStopException(

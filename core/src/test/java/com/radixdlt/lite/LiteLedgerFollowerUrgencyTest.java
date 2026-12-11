@@ -87,7 +87,7 @@ public final class LiteLedgerFollowerUrgencyTest {
           rust,
           mock(REv2TransactionAndProofStore.class),
           LedgerSyncLimitsConfig.defaults(),
-          20,
+          60_000,
           500,
           1000,
           urgent::get);
@@ -104,10 +104,10 @@ public final class LiteLedgerFollowerUrgencyTest {
         .thenReturn(Result.success(UInt64.fromNonNegativeLong(5)));
 
     follower.followOnce();
-    verify(rust).catchUp(20, 500, 1000);
+    verify(rust).catchUp(60_000, 500, 1000);
 
     urgent.set(true);
     follower.followOnce();
-    verify(rust).catchUp(20, 0, 0);
+    verify(rust).catchUp(60_000, 0, 0);
   }
 }

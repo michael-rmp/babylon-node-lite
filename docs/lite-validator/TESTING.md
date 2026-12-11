@@ -21,7 +21,8 @@ the database (`StateComputerLedgerLiteTest`, `LitePendingConsensusCommitsTest`),
 mismatching database view (`LiteStateComputerTest`, `StateComputerLedgerLiteTest`) and memory
 trimming (`LiteMemoryTrimmerTest`); in Rust the consistency gate, prepares on a mismatching view,
 the secondary view lock and the WAL links (`cargo test -p state-manager lite`,
-`cargo test -p state-manager wal_links`).
+`cargo test -p state-manager wal_links`), and the behaviour of a RocksDB secondary when the primary
+flushes a single column family (`cargo test -p node-common --test secondary_single_cf_flush`).
 
 ## Local networks
 
@@ -87,7 +88,7 @@ Measured there:
 | state version | equal to the validator's in nearly all samples, otherwise a few versions behind |
 | validator `missed_count` | 0 throughout |
 | memory | see [OPERATIONS.md](OPERATIONS.md#memory); without `malloc_trim` the process reached a 4 GB limit after ~15 h, with it the native part stays without trend |
-| restarts | one in the first 8 days as a validator (`v1.4.0.0-lite.1`), one after 7 days with `v1.4.0.0-lite.2`, see below |
+| restarts | one in the first 8 days as a validator (`v1.4.0.0-lite.1`), one after 7 days with `v1.4.0.0-lite.2`, one after 3 days with `v1.4.0.0-lite.3`, see below |
 
 On 2026-11-29, after 8 days without a restart, the lite validator stopped once (exit 255) and was
 restarted by systemd 2 minutes later. Preparing a vertex, it executed the vertex's ancestors on its
@@ -110,6 +111,27 @@ compares the consensus manager's epoch and round with the proof (every consensus
 them) and checks that the state tree and the accumulator trees are exactly at the proof's state
 version; a failing round update withholds the vertex like a state mismatch, and the mempool ignores
 an index entry above the view's top state version.
+
+With `v1.4.0.0-lite.3`, the extended gate refused an inconsistent view three times in four days
+(the substates one to four rounds behind the proof). Twice the view was consistent again after two
+attempts; on 2026-12-10 it stayed inconsistent for all 21 attempts (~2 s, the default of
+`lite.gate_retries`), and the lite validator stopped (exit 255) and was away for ~9 minutes (120 s
+until the restart, ~7 minutes to open the database). Nothing wrong was signed. The validator's
+RocksDB log showed the cause: each time, 150–400 ms before, the validator had flushed the
+`substates` column family alone (its memtable was full) and started a new WAL file. Reproduced with
+RocksDB 10.4.2 (`node-common/tests/secondary_single_cf_flush.rs`, and with the node's database in
+`state-manager` `lite::tests`): when the primary flushes one column family right after writes
+which the secondary has not read yet, the secondary's next catch-up skips those writes for that
+column family (their data is in the new SST file) but keeps its older memtable, which hides the
+SST file. All other column families show the newest writes. Catching up again does not change
+this; the primary's next write (into the new WAL file) does. On 2026-12-10, the network committed
+nothing for more than 2 s (many timeouts), which explains the stop. Since `v1.4.0.0-lite.4`, the
+gate waits for a consistent view for up to `lite.gate_max_wait_s` (60 s), catching up every 50 ms,
+and only then stops.
+
+Opening the validator's database took 405 s at each of two restarts: RocksDB replays the
+validator's write-ahead log, which it keeps at ~25–27 GiB (`max_total_wal_size` 0 = automatic;
+the validator's RocksDB log shows the limit of 27 GiB being reached all the time).
 
 ## Not tested
 

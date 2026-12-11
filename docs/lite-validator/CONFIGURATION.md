@@ -24,7 +24,8 @@ Unknown `lite.*` keys (e.g. a typo) are refused, and the message lists the valid
 | `lite.check_interval_ms` | 50 | ≥ 10 | How often to look (cheaply) whether the validator has written. |
 | `lite.min_follow_interval_ms` | 500 | ≥ 0 | Minimum time between two catch-ups (a catch-up costs ~80–100 ms on mainnet). Not applied while an epoch change waits for the database. |
 | `lite.follow_interval_ms` | 1000 | ≥ both above, ≤ 60000 | Catch up at the latest after this time. |
-| `lite.gate_retries` | 20 | ≥ 0 | How often to catch up again when the database shows an inconsistent state right after a catch-up. |
+| `lite.gate_max_wait_s` | 60 | 0–600 | For how long to catch up again (every 50 ms, not voting meanwhile) when the database shows an inconsistent state right after a catch-up. The known cause clears with the validator's next commit; if the view is still inconsistent after this time, the process stops (and systemd restarts it). |
+| `lite.gate_retries` | – | – | Replaced by `lite.gate_max_wait_s` in `v1.4.0.0-lite.4`. Still accepted, but has no effect (a warning at the start); remove it. |
 | `lite.max_consecutive_failures` | 30 | ≥ 1 | After this many failed catch-ups in a row, the process stops (and systemd restarts it). |
 | `lite.max_pending_committed` | 50 | ≥ 1 | Above this number of vertices that consensus has committed but the database does not show yet, the lite validator does not vote. |
 | `lite.malloc_trim_interval_s` | 300 | 0–86400 | Return free memory of the C allocator to the system every N seconds (0 = never). Without it, the process grows by hundreds of MB per hour. |

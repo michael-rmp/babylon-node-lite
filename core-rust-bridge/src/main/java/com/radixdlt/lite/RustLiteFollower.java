@@ -131,17 +131,18 @@ public final class RustLiteFollower {
    * current view is returned), but never for longer than the given time since the last one. And
    * however the files look, no catch-up starts sooner than the minimum interval after the last.
    *
-   * @param gateRetries how often to catch up again if the view is not consistent
+   * @param gateMaxWaitMs for how long to catch up again (with no snapshot possible meanwhile) if
+   *     the view is not consistent; 0 = give up at once
    * @param minIntervalMs the minimum time between two catch-ups
    * @param maxPostponementMs for how long a catch-up may be postponed; with 0 (and no minimum
    *     interval) every call catches up
    * @return the top state version of the current view
    */
   public Result<UInt64, LiteCatchUpError> catchUp(
-      int gateRetries, int minIntervalMs, int maxPostponementMs) {
+      int gateMaxWaitMs, int minIntervalMs, int maxPostponementMs) {
     return this.catchUpFunc.call(
         Tuple.tuple(
-            UInt32.fromNonNegativeInt(gateRetries),
+            UInt32.fromNonNegativeInt(gateMaxWaitMs),
             UInt32.fromNonNegativeInt(minIntervalMs),
             UInt32.fromNonNegativeInt(maxPostponementMs)));
   }

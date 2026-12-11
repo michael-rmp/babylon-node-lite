@@ -358,12 +358,14 @@ public final class LiteValidatorApplicationTest {
                 "lite.check_interval_ms", "50",
                 "lite.min_follow_interval_ms", "500",
                 "lite.follow_interval_ms", "1000",
-                "lite.gate_retries", "20",
+                "lite.gate_max_wait_s", "60",
                 "lite.max_consecutive_failures", "30",
                 "lite.max_pending_committed", "50"));
     properties.set("network.id", "1");
     properties.set("lite.primary_validator_address", validatorAddress(MAINNET, 2));
     properties.set("lite.malloc_trim_interval_s", "300");
+    // Replaced, but still accepted (an existing configuration must keep working):
+    properties.set(LiteConfig.GATE_RETRIES_KEY, "100");
     assertThat(properties.keys().stream().filter(k -> k.startsWith("lite.")))
         .containsExactlyInAnyOrderElementsOf(LiteConfig.KEYS);
     assertThat(LiteValidatorApplication.checkConfiguration(properties)).isEmpty();
@@ -379,6 +381,23 @@ public final class LiteValidatorApplicationTest {
             LiteValidatorApplication.checkConfiguration(
                 complete(Map.of("lite.follow_interval_ms", "5"))))
         .anyMatch(problem -> problem.startsWith("lite.follow_interval_ms must be between"));
+    assertThat(
+            LiteValidatorApplication.checkConfiguration(
+                complete(Map.of("lite.gate_max_wait_s", "601"))))
+        .anyMatch(problem -> problem.startsWith("lite.gate_max_wait_s must be between"));
+  }
+
+  @Test
+  public void the_consistency_gate_waits_a_minute_by_default() throws Exception {
+    assertThat(LiteConfig.fromRuntimeProperties(complete(Map.of())).orElseThrow())
+        .extracting(LiteConfig::gateMaxWaitS)
+        .isEqualTo(60);
+    // The replaced key changes nothing:
+    assertThat(
+            LiteConfig.fromRuntimeProperties(complete(Map.of(LiteConfig.GATE_RETRIES_KEY, "100")))
+                .orElseThrow())
+        .extracting(LiteConfig::gateMaxWaitS)
+        .isEqualTo(60);
   }
 
   @Test

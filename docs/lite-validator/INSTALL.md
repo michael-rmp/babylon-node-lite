@@ -357,8 +357,9 @@ sudo systemctl start lite-lite-1.service
 journalctl -u lite-lite-1.service -f
 ```
 
-Opening the validator's database takes a few minutes on mainnet (all SST files are read once,
-~4–5 minutes in our measurements). Then:
+Opening the validator's database takes ~7 minutes on mainnet: RocksDB replays all of the
+validator's write-ahead log, which it keeps at ~25–27 GiB (405 s in each of our measurements,
+December 2026). Then:
 
 ```bash
 curl -s localhost:3344/system/health            # lite validator: "status":"UP"

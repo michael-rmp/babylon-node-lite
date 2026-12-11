@@ -74,7 +74,7 @@ use node_common::metrics::*;
 use prometheus::{Histogram, IntCounter, IntGauge};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Start checks of a lite validator (the layer of database protection which is in our own code).
 ///
@@ -167,7 +167,7 @@ pub enum LiteCatchUpError {
     /// RocksDB failed to catch up (e.g. the primary deleted a WAL file in the meantime).
     /// The previous view is still valid; the caller should retry later.
     CatchUpFailed(String),
-    /// The view stayed inconsistent after all retries (see [`lite_consistent_view()`]).
+    /// The view stayed inconsistent for the whole time allowed (see [`lite_consistent_view()`]).
     /// The caller must not use the database until a later catch-up succeeds.
     InconsistentView(String),
     /// The ledger went backwards, or shows different hashes at the same state version.
@@ -314,6 +314,22 @@ const LITE_MAX_TRANSACTIONS_REPORTED_TO_MEMPOOL: u64 = 10_000;
 /// How long a catch-up waits for the database snapshots to be released.
 const LITE_VIEW_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// While the database view is inconsistent: the pause between two catch-ups (a catch-up itself
+/// takes ~0.1 s on mainnet).
+const LITE_GATE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+/// While the database view is inconsistent: how often a WARN says so again.
+const LITE_GATE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long the consistency gate had to wait for a consistent view (see
+/// [`StateManager::lite_catch_up()`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiteGateWait {
+    pub duration: Duration,
+    /// Including the one which led to the consistent view.
+    pub catch_ups: u32,
+}
+
 /// Lite validator: what [`StateManager::lite_follow()`] remembers between its calls.
 #[derive(Default)]
 pub struct LiteFollowState {
@@ -336,6 +352,8 @@ struct LiteFollowMetrics {
     catch_up_seconds: Histogram,
     view_changes: IntCounter,
     inconsistent_prepares: IntCounter,
+    inconsistent_views: IntCounter,
+    inconsistent_view_seconds: Histogram,
     memory: LiteMemoryMetrics,
 }
 
@@ -457,6 +475,20 @@ impl LiteFollowState {
                      states named in the request (see StateManager::lite_prepare()).",
                 ))
                 .registered_at(registry),
+                inconsistent_views: IntCounter::with_opts(opts(
+                    "lite_inconsistent_views_total",
+                    "Count of catch-ups whose database view was inconsistent at first (the \
+                     consistency gate then waited for a consistent one, or gave up).",
+                ))
+                .registered_at(registry),
+                inconsistent_view_seconds: new_histogram(
+                    opts(
+                        "lite_inconsistent_view_seconds",
+                        "How long the consistency gate waited for a consistent database view.",
+                    ),
+                    vec![0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0],
+                )
+                .registered_at(registry),
                 memory: LiteMemoryMetrics::new(registry),
             }),
             ..Self::default()
@@ -534,7 +566,7 @@ impl StateManager {
     pub fn lite_follow(
         &self,
         state: &mut LiteFollowState,
-        gate_retries: u32,
+        gate_max_wait: Duration,
         min_interval: Duration,
         max_postponement: Duration,
     ) -> Result<StateVersion, LiteCatchUpError> {
@@ -553,19 +585,34 @@ impl StateManager {
                 return Ok(view.state_version);
             }
         }
-        let result = self.lite_catch_up(state.view.as_ref(), gate_retries);
+        let result = self.lite_catch_up_measured(state.view.as_ref(), gate_max_wait);
         if let Some(metrics) = &state.metrics {
             metrics.catch_ups.inc();
             metrics
                 .catch_up_seconds
                 .observe(started_at.elapsed().as_secs_f64());
-            if let Ok(view) = &result {
-                if state.view.as_ref().map(|previous| previous.hashes) != Some(view.hashes) {
-                    metrics.view_changes.inc();
+            match &result {
+                Ok((view, gate_wait)) => {
+                    if state.view.as_ref().map(|previous| previous.hashes) != Some(view.hashes) {
+                        metrics.view_changes.inc();
+                    }
+                    if let Some(gate_wait) = gate_wait {
+                        metrics.inconsistent_views.inc();
+                        metrics
+                            .inconsistent_view_seconds
+                            .observe(gate_wait.duration.as_secs_f64());
+                    }
                 }
+                Err(LiteCatchUpError::InconsistentView(_)) => {
+                    metrics.inconsistent_views.inc();
+                    metrics
+                        .inconsistent_view_seconds
+                        .observe(gate_max_wait.as_secs_f64());
+                }
+                Err(_) => {}
             }
         }
-        let view = result?;
+        let (view, _) = result?;
         let state_version = view.state_version;
         state.view = Some(view);
         state.last_catch_up = Some((started_at, fingerprint));
@@ -591,40 +638,79 @@ impl StateManager {
     ///
     /// The given `previous` is the view returned by the last successful call (if any); it is used
     /// to detect a ledger that went backwards.
+    ///
+    /// Should the view be inconsistent, this waits for at most `gate_max_wait` (see
+    /// [`Self::lite_move_view()`]).
     pub fn lite_catch_up(
         &self,
         previous: Option<&LiteView>,
-        gate_retries: u32,
+        gate_max_wait: Duration,
     ) -> Result<LiteView, LiteCatchUpError> {
+        self.lite_catch_up_measured(previous, gate_max_wait)
+            .map(|(view, _)| view)
+    }
+
+    /// Like [`Self::lite_catch_up()`], and tells whether (and how long) the gate had to wait.
+    fn lite_catch_up_measured(
+        &self,
+        previous: Option<&LiteView>,
+        gate_max_wait: Duration,
+    ) -> Result<(LiteView, Option<LiteGateWait>), LiteCatchUpError> {
         let database = self.database.access_direct();
-        let view = {
+        let (view, gate_wait) = {
             let Some(_view_guard) = database.lock_view_for_catch_up(LITE_VIEW_LOCK_TIMEOUT) else {
                 return Err(LiteCatchUpError::CatchUpFailed(format!(
                     "database snapshots were not released within {:?}",
                     LITE_VIEW_LOCK_TIMEOUT
                 )));
             };
-            Self::lite_move_view(database.deref(), previous, gate_retries)?
+            Self::lite_move_view(database.deref(), previous, gate_max_wait)?
         };
         if previous.map(|previous| previous.hashes) != Some(view.hashes) {
             self.lite_handle_new_view(database.deref(), previous, &view);
         }
-        Ok(view)
+        Ok((view, gate_wait))
     }
 
     /// Catches up and verifies the result. To be called under the exclusive view lock.
+    ///
+    /// An inconsistent view is not used: this catches up again (every [`LITE_GATE_RETRY_INTERVAL`])
+    /// until the view is consistent, for at most `gate_max_wait`. Meanwhile the view lock keeps
+    /// every reader out, so nothing is prepared or voted on.
+    ///
+    /// The known cause (mainnet, December 2026; reproduced with RocksDB 10.4.2): the primary flushes
+    /// a single column family (e.g. `substates`) right after commits which this secondary has not
+    /// read yet. The catch-up then skips those commits for the flushed column family (their data
+    /// is in the new SST file), but keeps its older memtable, which hides the SST file. Further
+    /// catch-ups do not change that; the primary's next commit (in its new WAL file) does. So the
+    /// wait normally lasts until the primary's next commit, and only a long stall of the network
+    /// makes it run out.
     fn lite_move_view(
         database: &ActualStateManagerDatabase,
         previous: Option<&LiteView>,
-        gate_retries: u32,
-    ) -> Result<LiteView, LiteCatchUpError> {
-        let mut last_gate_failure = String::new();
-        for attempt in 0..=gate_retries {
+        gate_max_wait: Duration,
+    ) -> Result<(LiteView, Option<LiteGateWait>), LiteCatchUpError> {
+        let mut first_failure: Option<Instant> = None;
+        let mut last_report = Instant::now();
+        let mut catch_ups: u32 = 0;
+        loop {
+            catch_ups += 1;
             database
                 .catch_up_with_primary()
                 .map_err(|error| LiteCatchUpError::CatchUpFailed(error.to_string()))?;
             match lite_consistent_view(database) {
                 Ok(view) => {
+                    let gate_wait = first_failure.map(|since| LiteGateWait {
+                        duration: since.elapsed(),
+                        catch_ups,
+                    });
+                    if let Some(gate_wait) = &gate_wait {
+                        info!(
+                            "Lite validator: the database view is consistent again after {:?} \
+                             ({} catch-ups)",
+                            gate_wait.duration, gate_wait.catch_ups
+                        );
+                    }
                     if let Some(previous) = previous {
                         if view.state_version < previous.state_version {
                             return Err(LiteCatchUpError::Diverged(format!(
@@ -642,23 +728,42 @@ impl StateManager {
                             )));
                         }
                     }
-                    return Ok(view);
+                    return Ok((view, gate_wait));
                 }
                 Err(reason) => {
-                    warn!(
-                        "Lite validator: the database view is not consistent (attempt {} of {}): {}",
-                        attempt + 1,
-                        gate_retries + 1,
-                        reason
-                    );
-                    last_gate_failure = reason;
-                    // E.g. the link to a WAL file which the primary has just started is not there
-                    // yet: give it a moment.
-                    std::thread::sleep(Duration::from_millis(2));
+                    let since = match first_failure {
+                        None => {
+                            warn!(
+                                "Lite validator: the database view is not consistent: {}; not \
+                                 using it, catching up again until it is (at most {:?})",
+                                reason, gate_max_wait
+                            );
+                            let now = Instant::now();
+                            first_failure = Some(now);
+                            last_report = now;
+                            now
+                        }
+                        Some(since) => since,
+                    };
+                    let waited = since.elapsed();
+                    if waited >= gate_max_wait {
+                        return Err(LiteCatchUpError::InconsistentView(format!(
+                            "{} (still after {:?} and {} catch-ups)",
+                            reason, waited, catch_ups
+                        )));
+                    }
+                    if last_report.elapsed() >= LITE_GATE_REPORT_INTERVAL {
+                        warn!(
+                            "Lite validator: the database view is still inconsistent after {:?} \
+                             ({} catch-ups): {}",
+                            waited, catch_ups, reason
+                        );
+                        last_report = Instant::now();
+                    }
+                    std::thread::sleep(LITE_GATE_RETRY_INTERVAL.min(gate_max_wait - waited));
                 }
             }
         }
-        Err(LiteCatchUpError::InconsistentView(last_gate_failure))
     }
 
     /// Brings the in-memory services in line with a new database view. A regular node does all of
@@ -844,7 +949,7 @@ mod tests {
         }
 
         let lite = new_lite(&primary_path, &secondary_path);
-        let view = lite.lite_catch_up(None, 0).unwrap();
+        let view = lite.lite_catch_up(None, Duration::ZERO).unwrap();
         assert_eq!(view, top_of(&primary));
         assert_eq!(
             prepare_next_round_update(&lite).ledger_hashes,
@@ -858,7 +963,7 @@ mod tests {
         assert_eq!(top_of(&lite), view);
         assert_ne!(top_of(&primary), view);
 
-        let new_view = lite.lite_catch_up(Some(&view), 0).unwrap();
+        let new_view = lite.lite_catch_up(Some(&view), Duration::ZERO).unwrap();
         assert_eq!(new_view, top_of(&primary));
         assert_eq!(
             new_view.state_version.number(),
@@ -870,7 +975,10 @@ mod tests {
         );
 
         // Catching up without progress keeps the view:
-        assert_eq!(lite.lite_catch_up(Some(&new_view), 0).unwrap(), new_view);
+        assert_eq!(
+            lite.lite_catch_up(Some(&new_view), Duration::ZERO).unwrap(),
+            new_view
+        );
 
         // The lite has prepared the next round update (above). When the primary commits exactly
         // that, the lite's execution cache is moved forward instead of being thrown away...
@@ -883,7 +991,7 @@ mod tests {
         let unknown_root = TransactionTreeHash::from(Hash([9; 32]));
         assert!(!lite.execution_cache_manager.rebase(&unknown_root));
         // (The catch-up below puts the base where the database is.)
-        let new_view = lite.lite_catch_up(Some(&new_view), 0).unwrap();
+        let new_view = lite.lite_catch_up(Some(&new_view), Duration::ZERO).unwrap();
         assert_eq!(new_view, committed_view);
         assert_eq!(
             prepare_next_round_update(&lite).ledger_hashes,
@@ -892,7 +1000,7 @@ mod tests {
 
         // Over epoch changes, the lite's protocol state is the one the primary has tracked:
         commit_round_updates_until_epoch(&primary, Epoch::of(new_view.epoch.number() + 2));
-        let later_view = lite.lite_catch_up(Some(&new_view), 0).unwrap();
+        let later_view = lite.lite_catch_up(Some(&new_view), Duration::ZERO).unwrap();
         assert_eq!(later_view, top_of(&primary));
         assert!(later_view.epoch.number() > new_view.epoch.number());
         assert_eq!(
@@ -938,8 +1046,13 @@ mod tests {
         }
         let lite = new_lite(&primary_path, &secondary_path);
         let mut state = LiteFollowState::new(&MetricRegistry::new());
-        lite.lite_follow(&mut state, 0, Duration::ZERO, Duration::from_secs(3600))
-            .unwrap();
+        lite.lite_follow(
+            &mut state,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
         assert!(state.last_catch_up.is_some());
 
         // A mismatch is returned (not a panic), counted, and the next catch-up is due at once:
@@ -959,8 +1072,13 @@ mod tests {
 
         // The lite goes on as before: it follows and prepares what the primary prepares.
         prepare_and_commit_round_update(&primary);
-        lite.lite_follow(&mut state, 0, Duration::ZERO, Duration::from_secs(3600))
-            .unwrap();
+        lite.lite_follow(
+            &mut state,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
         assert_eq!(top_of(&lite), top_of(&primary));
         let prepared = lite
             .lite_prepare(&mut state, next_round_update_request(&lite))
@@ -1011,8 +1129,13 @@ mod tests {
         }
         let lite = new_lite(&primary_path, &dir.path().join("secondary"));
         let mut state = LiteFollowState::new(&MetricRegistry::new());
-        lite.lite_follow(&mut state, 0, Duration::ZERO, Duration::from_secs(3600))
-            .unwrap();
+        lite.lite_follow(
+            &mut state,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
 
         let failure = lite
             .lite_prepare(&mut state, backwards_round_request(&lite))
@@ -1094,7 +1217,7 @@ mod tests {
         }
         let lite = new_lite(&primary_path, &dir.path().join("secondary"));
         // Within an epoch, a regular proof passes (its round is the consensus manager's):
-        let view = lite.lite_catch_up(None, 0).unwrap();
+        let view = lite.lite_catch_up(None, Duration::ZERO).unwrap();
         assert_eq!(view.next_epoch, None);
 
         // The consensus manager is at the round after the proof's, as if the substates were one
@@ -1109,12 +1232,154 @@ mod tests {
         commit_next_round_update_under_proof_of_round(&primary, proof_round);
         let refusal = lite_consistent_view(primary.database.access_direct().deref()).unwrap_err();
         assert!(refusal.contains("the substates show epoch"), "{}", refusal);
-        match lite.lite_catch_up(Some(&view), 0) {
+        match lite.lite_catch_up(Some(&view), Duration::ZERO) {
             Err(LiteCatchUpError::InconsistentView(reason)) => {
                 assert!(reason.contains("the substates show epoch"), "{}", reason)
             }
             other => panic!("expected an inconsistent view, got {:?}", other),
         }
+    }
+
+    /// A primary whose epochs are long enough for the tests below (no epoch change in between).
+    fn primary_with_long_epochs(primary_path: &std::path::Path) -> StateManager {
+        create_bootstrapped_state_manager(
+            StateManagerConfig::new_for_testing(primary_path.to_str().unwrap()),
+            BabylonSettings::test_default().with_consensus_manager_config(
+                ConsensusManagerConfig::test_default().with_epoch_change_condition(
+                    EpochChangeCondition {
+                        min_round_count: 100,
+                        max_round_count: 100,
+                        target_duration_millis: 0,
+                    },
+                ),
+            ),
+        )
+    }
+
+    /// The mainnet case (December 2026): the primary commits, then flushes `substates` alone
+    /// before this secondary has read those commits. The secondary then shows the newest proof,
+    /// but the substates of before those commits - however often it catches up - until the
+    /// primary's next commit.
+    fn lite_behind_a_single_substates_flush(
+        primary: &StateManager,
+        lite: &StateManager,
+    ) -> LiteView {
+        let view = lite.lite_catch_up(None, Duration::ZERO).unwrap();
+        for _ in 0..3 {
+            prepare_and_commit_round_update(primary);
+        }
+        primary.database.access_direct().flush_only_substates();
+        view
+    }
+
+    #[test]
+    fn the_gate_waits_for_the_primarys_next_commit_after_a_single_column_family_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary");
+        let primary = primary_with_long_epochs(&primary_path);
+        for _ in 0..3 {
+            prepare_and_commit_round_update(&primary);
+        }
+        let lite = new_lite(&primary_path, &dir.path().join("secondary"));
+        let view = lite_behind_a_single_substates_flush(&primary, &lite);
+
+        // Without waiting, the gate refuses the view (and repeating that does not help):
+        for _ in 0..3 {
+            match lite.lite_catch_up(Some(&view), Duration::ZERO) {
+                Err(LiteCatchUpError::InconsistentView(reason)) => {
+                    assert!(reason.contains("the substates show epoch"), "{}", reason)
+                }
+                other => panic!("expected an inconsistent view, got {:?}", other),
+            }
+        }
+
+        // Waiting, the gate lets the view through once the primary has committed again:
+        let delay = Duration::from_millis(300);
+        let (view_after, gate_wait) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(delay);
+                prepare_and_commit_round_update(&primary);
+            });
+            lite.lite_catch_up_measured(Some(&view), Duration::from_secs(30))
+                .unwrap()
+        });
+        assert_eq!(view_after, top_of(&primary));
+        let gate_wait = gate_wait.expect("the gate had to wait");
+        assert!(gate_wait.duration >= delay / 2, "{:?}", gate_wait);
+        assert!(
+            gate_wait.duration < Duration::from_secs(30),
+            "{:?}",
+            gate_wait
+        );
+        assert!(gate_wait.catch_ups > 1, "{:?}", gate_wait);
+
+        // And the next catch-up is a regular one:
+        assert_eq!(
+            lite.lite_catch_up_measured(Some(&view_after), Duration::from_secs(30)),
+            Ok((view_after, None))
+        );
+    }
+
+    #[test]
+    fn the_gate_gives_up_after_the_maximum_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary");
+        let primary = primary_with_long_epochs(&primary_path);
+        for _ in 0..3 {
+            prepare_and_commit_round_update(&primary);
+        }
+        let lite = new_lite(&primary_path, &dir.path().join("secondary"));
+        let view = lite_behind_a_single_substates_flush(&primary, &lite);
+
+        let max_wait = Duration::from_millis(400);
+        let started_at = Instant::now();
+        match lite.lite_catch_up(Some(&view), max_wait) {
+            Err(LiteCatchUpError::InconsistentView(reason)) => {
+                assert!(reason.contains("the substates show epoch"), "{}", reason);
+                assert!(reason.contains("catch-ups)"), "{}", reason);
+            }
+            other => panic!("expected an inconsistent view, got {:?}", other),
+        }
+        let took = started_at.elapsed();
+        assert!(took >= max_wait, "{:?}", took);
+        assert!(took < max_wait + Duration::from_secs(5), "{:?}", took);
+    }
+
+    #[test]
+    fn lite_follow_counts_the_gate_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary");
+        let primary = primary_with_long_epochs(&primary_path);
+        for _ in 0..3 {
+            prepare_and_commit_round_update(&primary);
+        }
+        let lite = new_lite(&primary_path, &dir.path().join("secondary"));
+        let registry = MetricRegistry::new();
+        let mut state = LiteFollowState::new(&registry);
+        let always = Duration::ZERO;
+        lite.lite_follow(&mut state, Duration::ZERO, always, always)
+            .unwrap();
+        for _ in 0..3 {
+            prepare_and_commit_round_update(&primary);
+        }
+        primary.database.access_direct().flush_only_substates();
+
+        assert!(matches!(
+            lite.lite_follow(&mut state, Duration::ZERO, always, always),
+            Err(LiteCatchUpError::InconsistentView(_))
+        ));
+        let top = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                prepare_and_commit_round_update(&primary);
+            });
+            lite.lite_follow(&mut state, Duration::from_secs(30), always, always)
+                .unwrap()
+        });
+        assert_eq!(top, top_of(&primary).state_version);
+        let metrics = state.metrics.as_ref().unwrap();
+        assert_eq!(metrics.inconsistent_views.get(), 2);
+        assert_eq!(metrics.inconsistent_view_seconds.get_sample_count(), 2);
     }
 
     #[test]
@@ -1133,27 +1398,48 @@ mod tests {
         let lite = new_lite(&primary_path, &dir.path().join("with_links"));
         let mut state = LiteFollowState::default();
         let start = top_of(&primary).state_version;
-        assert_eq!(lite.lite_follow(&mut state, 0, never, long), Ok(start));
-        assert_eq!(lite.lite_follow(&mut state, 0, never, long), Ok(start));
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, long),
+            Ok(start)
+        );
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, long),
+            Ok(start)
+        );
         let unchanged_since = state.last_catch_up.clone().unwrap().0;
         prepare_and_commit_round_update(&primary);
         let next = top_of(&primary).state_version;
         assert_ne!(next, start);
-        assert_eq!(lite.lite_follow(&mut state, 0, never, long), Ok(next));
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, long),
+            Ok(next)
+        );
         assert_eq!(top_of(&lite).state_version, next);
         // ... and nothing was caught up in between:
         assert!(state.last_catch_up.clone().unwrap().0 > unchanged_since);
         let caught_up_at = state.last_catch_up.clone().unwrap().0;
-        assert_eq!(lite.lite_follow(&mut state, 0, never, long), Ok(next));
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, long),
+            Ok(next)
+        );
         assert_eq!(state.last_catch_up.clone().unwrap().0, caught_up_at);
         // Too soon after the last catch-up, even a visible change has to wait:
         prepare_and_commit_round_update(&primary);
-        assert_eq!(lite.lite_follow(&mut state, 0, long, long), Ok(next));
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, long, long),
+            Ok(next)
+        );
         let next = top_of(&primary).state_version;
-        assert_eq!(lite.lite_follow(&mut state, 0, never, long), Ok(next));
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, long),
+            Ok(next)
+        );
         let caught_up_at = state.last_catch_up.clone().unwrap().0;
         // Without postponement, every call catches up:
-        assert_eq!(lite.lite_follow(&mut state, 0, never, never), Ok(next));
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, never),
+            Ok(next)
+        );
         assert!(state.last_catch_up.clone().unwrap().0 > caught_up_at);
 
         // Without WAL links there is no cheap check, only the time limit:
@@ -1166,11 +1452,17 @@ mod tests {
             },
         );
         let mut state = LiteFollowState::default();
-        assert_eq!(lite.lite_follow(&mut state, 0, never, long), Ok(next));
-        prepare_and_commit_round_update(&primary);
-        assert_eq!(lite.lite_follow(&mut state, 0, never, long), Ok(next));
         assert_eq!(
-            lite.lite_follow(&mut state, 0, never, never),
+            lite.lite_follow(&mut state, Duration::ZERO, never, long),
+            Ok(next)
+        );
+        prepare_and_commit_round_update(&primary);
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, long),
+            Ok(next)
+        );
+        assert_eq!(
+            lite.lite_follow(&mut state, Duration::ZERO, never, never),
             Ok(top_of(&primary).state_version)
         );
     }
@@ -1184,19 +1476,19 @@ mod tests {
             BabylonSettings::test_default(),
         );
         let lite = new_lite(&primary_path, &dir.path().join("secondary"));
-        let view = lite.lite_catch_up(None, 0).unwrap();
+        let view = lite.lite_catch_up(None, Duration::ZERO).unwrap();
 
         let mut ahead = view.clone();
         ahead.state_version = view.state_version.next().unwrap();
         assert!(matches!(
-            lite.lite_catch_up(Some(&ahead), 0),
+            lite.lite_catch_up(Some(&ahead), Duration::ZERO),
             Err(LiteCatchUpError::Diverged(_))
         ));
 
         let mut forked = view.clone();
         forked.hashes.state_root = StateHash::from(Hash([7; 32]));
         assert!(matches!(
-            lite.lite_catch_up(Some(&forked), 0),
+            lite.lite_catch_up(Some(&forked), Duration::ZERO),
             Err(LiteCatchUpError::Diverged(_))
         ));
         drop(primary);

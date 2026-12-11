@@ -11,6 +11,7 @@ node). The list of changed upstream files is in [NOTICE](../../NOTICE).
 |---|---|
 | `core-rust/state-manager/src/store/rocks_db.rs` | opening the validator's database as a RocksDB secondary instance, its options |
 | `core-rust/node-common/src/store/rocks_db.rs` | view lock of the secondary (reads under a shared lock, catch-up under an exclusive one; secondaries have no snapshots), write block |
+| `core-rust/node-common/tests/secondary_single_cf_flush.rs` | what a RocksDB secondary shows after the primary flushed a single column family (the cause of inconsistent views, see `lite_move_view` in `lite.rs`); fails if a RocksDB update changes it |
 | `core-rust/state-manager/src/store/wal_links.rs` | links to the validator's WAL files (inotify), cheap check whether the validator has written |
 | `core-rust/state-manager/src/lite.rs` | start checks, catch-up, consistency gate, following (`lite_follow`), updating caches and mempool after a catch-up, preparing with a state mismatch as an error (`lite_prepare`) |
 | `core-rust/state-manager/src/transaction/preparation.rs` | `prepare_checked`: the checks of `prepare` (states before and after the ancestors, the round update) as errors instead of panics (a standard node still panics) |

@@ -82,7 +82,7 @@ extern "system" fn Java_com_radixdlt_lite_RustLiteFollower_catchUp(
     jni_sbor_coded_call(
         &env,
         request_payload,
-        |(gate_retries, min_interval_ms, max_postponement_ms): (u32, u32, u32)| -> Result<u64, LiteCatchUpError> {
+        |(gate_max_wait_ms, min_interval_ms, max_postponement_ms): (u32, u32, u32)| -> Result<u64, LiteCatchUpError> {
             // Note: the environment's own lock is only held to clone these two handles.
             let (state_manager, follow_state) = {
                 let node_rust_env = JNINodeRustEnvironment::get(&env, j_node_rust_env);
@@ -97,7 +97,7 @@ extern "system" fn Java_com_radixdlt_lite_RustLiteFollower_catchUp(
             state_manager
                 .lite_follow(
                     &mut follow_state,
-                    gate_retries,
+                    std::time::Duration::from_millis(gate_max_wait_ms as u64),
                     std::time::Duration::from_millis(min_interval_ms as u64),
                     std::time::Duration::from_millis(max_postponement_ms as u64),
                 )
